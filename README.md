@@ -15,7 +15,7 @@
 
 [![TSP 工作台 MIT](https://img.shields.io/badge/TSP_Workbench-MIT-7C65A8?style=flat-square)](./LICENSE) [![Python 3.11+](https://img.shields.io/badge/Python-3.11+-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/) [![Node 20+](https://img.shields.io/badge/Node.js-20+-339933?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/) [![React 18](https://img.shields.io/badge/React-18-61DAFB?style=flat-square&logo=react&logoColor=black)](https://react.dev/) [![Polars 1.44](https://img.shields.io/badge/Polars-1.44-6f42c1?style=flat-square)](./backend/pyproject.toml)
 
-[赞助商](#sponsors)　 [为什么做 TSP](#why-tsp)　 [核心功能](#features)　 **[快速开始](#quick-start)**　 [界面预览](#screenshots)　 [整体架构](#architecture)　 [扩展与导入](#extensions)　 [AI 接入](./docs/ai-integration.md)　 [交流群](#community-group)
+[为什么做 TSP](#why-tsp)　 [核心功能](#features)　 **[快速开始](#quick-start)**　 [界面预览](#screenshots)　 [整体架构](#architecture)　 [扩展与导入](#extensions)　 [AI 接入](./docs/ai-integration.md)　 [交流群](#community-group)
 
 </div>
 
@@ -26,35 +26,6 @@
 - **港美股接入**：侧栏可切换 A 股 / 港股 / 美股。日K同步、强度梯队、市场环境、情绪雷达（目录未全覆盖时降级样本评分）、异动监控、监控中心、指数与复盘/回测均按市场适配；使用和限制见 [多市场说明](./docs/multi-market.md)。
 - **数据源按市场路由**：数据板块为每个市场提供独立数据源卡片，不继承 A 股配置。fuyao/tdxquant 仅适配 A 股（实时+日K）；港美股默认走 TickFlow——免费历史日K + 有效 Key 的按标的实时（自选/监控标的）。前复权投影有缺口时按标的整只隔离（旧数据保留、其余照常发布，结果列出缺口标的），任务不再整体失败。
 - **持仓提醒增强**：手续费按笔记录（每笔买入/卖出含股数与成交价，可增删改），持仓数量随交易记录联动；实际盈亏 = 未实现 + 已实现 − 手续费，悬停可见拆分；止盈/止损支持百分比与价格切换，按成本价自动换算（止跌价可高于成本价，作为锁盈回撤保护线）；表格列可自定义显隐，顶部汇总实际盈亏 / 盈利 / 亏损。详见 [功能手册](./docs/features.md#-持仓提醒lots)。
-
-<a id="sponsors"></a>
-
-## 赞助支持
-
-<p align="center">
-  <a href="https://modelflare.dev/sign-up?partner=CFYSN0AM2APC" target="_blank" rel="noopener noreferrer">
-    <img src="docs/sponsors/modelflare_banner_zh.png?v=1" alt="Modelflare — 低成本接入 GPT、Claude、Gemini、Grok 及 40+ 图片/视频模型" width="100%">
-  </a><br>
-  <strong>感谢 <a href="https://modelflare.dev/sign-up?partner=CFYSN0AM2APC">Modelflare</a> 赞助本项目！</strong> 由美国 Havenbyte LLC 运营，满血稳定不掺水，低成本接入 GPT、Claude、Gemini、Grok 及 40+ 图片/视频模型。指定 OpenAI 分组提供 65% / 75% / 85% 每日缓存命中率保障。单笔充值 US$20 解锁 GPT 0.015x，US$50 解锁 Claude 0.1x。支持大陆正规商务合作。<strong><a href="https://modelflare.dev/sign-up?partner=CFYSN0AM2APC">专属链接注册&nbsp;→</a></strong>
-</p>
-
-<p align="center">
-  <a href="https://www.runninghub.ai/zh-cn/call-api?source=github&inviteCode=edt5wh7c" target="_blank" rel="noopener noreferrer">
-    <img src="docs/sponsors/runninghub-banner-v8.svg?v=2" alt="RunningHub API — 一个 API Key 直连 400+ 主流大模型" width="100%">
-  </a><br>
-  <strong>本项目由赞助商 <a href="https://www.runninghub.ai/zh-cn/call-api?source=github&amp;inviteCode=edt5wh7c">RunningHub</a> 提供支持</strong> · 一个 API Key 直连 400+ 主流大模型 · <strong><a href="https://www.runninghub.ai/zh-cn/call-api?source=github&amp;inviteCode=edt5wh7c">立即免费测试&nbsp;→</a></strong>
-</p>
-
-<p id="x6-ai" align="center">
-  <a href="https://console.x6.ai/register?code=tuSkEebA" target="_blank" rel="noopener noreferrer">
-    <img src="docs/sponsors/x6-ai-banner-zh.png" alt="x6.ai · 一个 Key 直连 100+ 模型 · ¥33 包月" width="100%">
-  </a><br>
-  <strong>合作伙伴 x6.ai</strong> · 一个 Key 直连 Claude、GPT、Gemini、Grok 及国产主流模型等 100+ 模型，缓存命中率保底 91%。<br>
-  专用客户端一键下载登录，免配置。会员 US$5/月起，支持支付宝、Visa 和万事达卡。<br>
-  <strong><a href="https://console.x6.ai/register?code=tuSkEebA">专属链接注册，领 8 折、9 折优惠券&nbsp;→</a></strong>
-</p>
-
----
 
 <a id="project-scope"></a>
 
@@ -289,12 +260,9 @@ git fetch origin && git reset --hard origin/main
 <a id="社区"></a>
 
 <details>
-<summary>交流群与微信赞赏</summary>
+<summary>交流群</summary>
 
 <a id="community-group"><img src="./community-qr-code.jpg" alt="TSP 交流群二维码" width="163" height="180"></a>
-<img src="./assets/support/wechat-appreciation.jpg" alt="TSP 微信赞赏码" width="180" height="180">
-
-赞助用于 TSP 的日常维护，包括修复问题、审查 PR、完善测试和文档，以及支付持续集成和网站托管等基础设施费用。感谢支持让开源可持续。
 
 </details>
 
