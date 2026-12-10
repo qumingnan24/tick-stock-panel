@@ -20,12 +20,17 @@ _work = SharedWork("daily.prepare", max_pending=32, max_entries=128,
 
 
 def ensure_history(repo, capset, symbol: str, asset_type: str, start: date, end: date, *, on_updated=None) -> pl.DataFrame:
+    from app.markets import market_of
+
+    market = market_of(symbol) if asset_type == "stock" else "cn"
+    namespace = f"stock_{market}" if market != "cn" else asset_type
     # 默认详情与自选共用至少一年窗口，指标有足够预热且不会各自重复补同一标的。
     fetch_start = min(start, end - timedelta(days=365))
     source = kline_sync.preferences.data_source_stamp()
     key = (str(repo.store.data_dir.resolve()), capset, asset_type, symbol, fetch_start, end,
-           kline_sync.preferences.get_daily_data_provider(), kline_sync.preferences.get_adj_factor_provider(),
-           source, repo.get_enriched_generation_snapshot(asset_type).through(end))
+           kline_sync.preferences.get_market_data_provider("daily", market),
+           kline_sync.preferences.get_market_data_provider("adj_factor", market),
+           source, repo.get_enriched_generation_snapshot(namespace).through(end))
 
     def run():
         with shared_heavy_job_limiter.slot("normal", timeout=30):
@@ -47,6 +52,37 @@ def _ensure_history(repo, capset, symbol: str, asset_type: str, start: date, end
     if not local.is_empty():
         repo.remember_prepared_daily(asset_type, local)
         return local
+
+    from app.markets import market_of
+
+    market = market_of(symbol) if asset_type == "stock" else "cn"
+    if market != "cn":
+        from app.services.market_sync import build_market_enriched
+
+        provider_name = kline_sync.preferences.get_market_data_provider("daily", market)
+        start_time = datetime.combine(start, time.min, CN_TZ)
+        end_time = datetime.combine(end, time.max, CN_TZ)
+        frames = list(kline_sync.iter_daily_frames(
+            [symbol], capset, asset_type="stock", market=market, provider_name=provider_name,
+            start_time=start_time, end_time=end_time,
+        ))
+        if not frames:
+            return pl.DataFrame()
+        raw = kline_sync._normalize_daily(pl.concat(frames, how="diagonal_relaxed"))
+        raw = raw.filter((pl.col("symbol") == symbol) & pl.col("date").is_between(start, end)).sort("date")
+        if raw.is_empty():
+            return raw
+        if not invalid_daily_rows(raw).is_empty():
+            raise ValueError("日K数据校验失败，原数据保持不变")
+        enriched, _forward_issues = build_market_enriched(
+            raw, [symbol], start_time, end_time, capset, market, provider_name,
+        )
+        if source != kline_sync.preferences.data_source_stamp():
+            raise WorkBusyError("数据源配置已变化，请重新补齐")
+        repo.append_daily(raw, market=market)
+        repo.append_enriched(enriched, market=market)
+        repo.remember_prepared_daily("stock", enriched)
+        return enriched
 
     frames = list(kline_sync.iter_daily_frames(
         [symbol], capset, asset_type=asset_type,
@@ -102,7 +138,7 @@ def prepare(repo, capset, symbols: list[str], end: date, *, on_updated=None) -> 
             if isinstance(exc, (WorkBusyError, HeavyJobLimitTimeoutError)):
                 status, message = "busy", "后台补齐繁忙，请稍后重试"
             elif isinstance(exc, kline_sync.DailySourceUnavailableError):
-                status, message = "unsupported", "当前数据源不支持该标的日K，请配置可用数据源"
+                status, message = "unsupported", str(exc)
             else:
                 status, message = "failed", "日K补齐失败，请检查数据源或稍后重试"
                 logger.warning("自选日K补齐失败 (%s)", symbol, exc_info=True)

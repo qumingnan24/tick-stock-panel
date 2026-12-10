@@ -353,6 +353,10 @@ class QuoteService:
         self._etf_history_cache: tuple[tuple, pl.DataFrame] | None = None
         from app.services.quote_demand import QuoteDemand
         self._quote_demand = QuoteDemand()
+        self._market_quotes: dict[str, tuple[tuple, pl.DataFrame, float]] = {}
+        self._market_indices: dict[str, pl.DataFrame] = {}
+        self._market_quote_errors: dict[str, str] = {}
+        self._market_quote_completed: dict[str, float] = {}
 
     # ================================================================
     # 生命周期
@@ -390,13 +394,13 @@ class QuoteService:
         # 持久化语义归 disable() (用户主动关闭)。
         logger.info("行情服务已停止")
 
-    def enable(self) -> bool:
+    def enable(self, market: str = "cn") -> bool:
         """开启自动行情 (不立即启动线程，等下一个交易时段)。
 
         none 档无实时行情权限,拒绝开启并返回 False;
         free 档开启自选实时,starter+ 开启全市场实时。返回值表示是否真正开启。
         """
-        if not self.is_realtime_allowed():
+        if not (self.is_realtime_allowed() if market == "cn" else self._market_status(market)["realtime_allowed"]):
             logger.warning("实时行情开启被拒:当前档位(none)无实时行情权限")
             return False
         self._enabled = True
@@ -463,7 +467,11 @@ class QuoteService:
         也不启动,并同步 preferences 为关闭(避免 UI 误显示已开启)。
         """
         from app.services import preferences
-        if not self.is_realtime_allowed():
+        foreign_allowed = any(
+            self._market_status(market)["realtime_allowed"]
+            for market in ("hk", "us")
+        )
+        if not self.is_realtime_allowed() and not foreign_allowed:
             if preferences.get_realtime_quotes_enabled():
                 self._save_enabled(False)
             # 带生效源: 便于判断「该切哪个源」, 而不是只看到 TickFlow 档位
@@ -688,9 +696,9 @@ class QuoteService:
             return df.filter(pl.col("symbol").is_in(symbols))
         return df
 
-    def subscribe_quotes(self, client_id: str, symbols: list[str]) -> None:
+    def subscribe_quotes(self, client_id: str, symbols: list[str], market: str | None = None) -> None:
         """Register demand only; HTTP readers never start their own market fetch."""
-        self._quote_demand.subscribe(client_id, symbols)
+        self._quote_demand.subscribe(client_id, symbols, market)
 
     def unsubscribe_quotes(self, client_id: str) -> None:
         self._quote_demand.unsubscribe(client_id)
@@ -704,12 +712,179 @@ class QuoteService:
         etf = self._repo.get_etf_instruments()
         etfs = set(etf["symbol"].to_list()) if not etf.is_empty() and "symbol" in etf.columns else set()
         for symbol in wanted:
+            if symbol.upper().endswith((".HK", ".US")):
+                continue
             asset = "etf" if symbol in etfs else "index" if symbol in indices else "stock"
             result[asset].add(symbol)
         return result
 
-    def status(self) -> dict:
+    def get_market_stock_quotes(self, market: str, symbols: list[str] | None = None) -> pl.DataFrame:
+        from app.services import preferences
+
+        stamp = preferences.data_source_stamp()
+        with self._lock:
+            cached = self._market_quotes.get(market)
+            frame = cached[1].clone() if cached and cached[0] == stamp else pl.DataFrame()
+        return frame.filter(pl.col("symbol").is_in(symbols)) if symbols and not frame.is_empty() else frame
+
+    def get_market_index_quotes(self, market: str) -> pl.DataFrame:
+        with self._lock:
+            frame = self._market_indices.get(market)
+            return frame.clone() if frame is not None else pl.DataFrame()
+
+    def _market_status(self, market: str) -> dict:
+        from app.data_providers.capabilities import provider_supports_market
+        from app.markets import is_realtime_session
+        from app.services import preferences
+
+        provider = preferences.get_market_data_provider("realtime", market)
+        if provider == "tickflow":
+            from app.data_providers.capabilities import build_capability_matrix
+            from app.tickflow import policy
+
+            matrix = build_capability_matrix({"realtime_data_provider": provider}, policy.base_tier_name(), market)
+            allowed = next(cap["usable"] for cap in matrix["capabilities"] if cap["id"] == "realtime")
+        else:
+            from app.data_providers import custom
+
+            allowed = custom.provider_has_dataset(provider, "realtime") and provider_supports_market(provider, "realtime", market)
+        with self._lock:
+            cached = self._market_quotes.get(market)
+            fetched_at = cached[2] if cached else None
+            error = self._market_quote_errors.get(market)
+            indices = self._market_indices.get(market)
+        frame = self.get_market_stock_quotes(market)
+        trading = is_realtime_session(market)
+        return {
+            "market": market, "provider": provider, "enabled": self._enabled, "running": self._running,
+            "paused": self._paused, "mode": "watchlist" if allowed else "none", "realtime_allowed": allowed,
+            "interval_s": self._interval, "symbol_count": frame.height,
+            "index_symbol_count": indices.height if indices is not None else 0,
+            "quote_age_ms": round(time.time() * 1000 - fetched_at) if fetched_at else None,
+            "is_trading_hours": trading, "is_polling_window": trading,
+            "market_phase": "trading" if trading else "closed", "last_fetch_ms": fetched_at,
+            "error": error if allowed else f"{provider} 未提供所选市场实时行情，请配置该市场数据源",
+        }
+
+    def _fetch_foreign_quotes(self, market: str) -> None:
+        from httpx import HTTPError
+
+        from app.data_providers.capabilities import require_provider_market
+        from app.markets import market_now, market_of
+        from app.services import preferences
+
+        if not self._repo or self._paused:
+            return
+        with self._fetch_lock:
+            completed = self._market_quote_completed.get(market, 0)
+            if time.perf_counter() - completed < min(2., self._interval):
+                return
+            stamp = preferences.data_source_stamp()
+            wanted = set(self._quote_demand.symbols(self._repo.store.data_dir))
+            engine = getattr(self._app_state, "monitor_engine", None) if self._app_state else None
+            if engine is not None:
+                for rule in engine.rules.values():
+                    if rule.get("market", "cn") == market and rule.get("enabled", True):
+                        wanted.update(str(symbol) for symbol in rule.get("symbols", []) if symbol)
+            symbols = sorted(symbol for symbol in wanted if market_of(symbol) == market)
+            provider_name = preferences.get_market_data_provider("realtime", market)
+            fresh_frame = None
+            try:
+                require_provider_market(provider_name, "realtime", market)
+                if not self._market_status(market)["realtime_allowed"]:
+                    raise ValueError(f"{provider_name} 实时行情能力不可用，请检查数据源配置")
+                if symbols:
+                    if provider_name == "tickflow":
+                        from app.data_providers.tickflow_provider import TickFlowProvider
+
+                        provider = TickFlowProvider()
+                    else:
+                        from app.data_providers import custom
+
+                        provider = custom.get_provider(provider_name)
+                    fetch = getattr(provider, "get_realtime_symbols", None)
+                    records = fetch(symbols, asset_type="stock") if callable(fetch) else provider.get_realtime()
+                    if isinstance(records, pl.DataFrame):
+                        records = records.to_dicts()
+                    normalized = []
+                    for record in records or []:
+                        symbol, price, timestamp = record.get("symbol"), record.get("last_price"), record.get("timestamp")
+                        if symbol not in symbols or price is None or price <= 0 or not timestamp:
+                            continue
+                        quote_date = market_now(market, datetime.fromtimestamp(timestamp / 1000, CN_TZ)).date()
+                        previous = record.get("prev_close")
+                        normalized.append({
+                            **record, "close": price, "date": quote_date, "quote_ts": timestamp,
+                            "change_amount": price - previous if previous else None,
+                            "change_pct": price / previous - 1 if previous else record.get("change_pct"),
+                        })
+                    if not normalized:
+                        raise ValueError(f"{provider_name} 未返回所选标的的有效行情，请核对代码和市场覆盖")
+                    frame = pl.DataFrame(normalized).drop("ext", strict=False)
+                    if preferences.data_source_stamp() != stamp:
+                        return
+                    with self._lock:
+                        cached = self._market_quotes.get(market)
+                        if cached and cached[0] == stamp:
+                            keep = cached[1].filter(~pl.col("symbol").is_in(frame["symbol"].to_list()))
+                            merged = pl.concat([keep, frame], how="diagonal_relaxed")
+                        else:
+                            merged = frame
+                        self._market_quotes[market] = (stamp, merged, time.time() * 1000)
+                        self._market_quote_errors.pop(market, None)
+                        fresh_frame = frame.clone()
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError, HTTPError, pl.exceptions.PolarsError) as exc:
+                with self._lock:
+                    self._market_quote_errors[market] = f"{provider_name} 未能提供有效的{market}行情，请检查数据源权限、市场覆盖和标的代码"
+                logger.warning("%s 行情拉取失败 (%s)", market, type(exc).__name__)
+            try:
+                from app.services.index_sync_market import fetch_market_index_quotes
+
+                rows = fetch_market_index_quotes(market)
+                if rows and not self._paused:
+                    with self._lock:
+                        self._market_indices[market] = pl.DataFrame(rows)
+            except (OSError, ValueError, KeyError, pl.exceptions.PolarsError) as exc:
+                logger.warning("%s 指数行情拉取失败 (%s)", market, type(exc).__name__)
+            self._market_quote_completed[market] = time.perf_counter()
+            if fresh_frame is not None and not fresh_frame.is_empty():
+                self._evaluate_foreign_monitors(market, fresh_frame)
+        self._broadcast_quote_updated()
+
+    def _evaluate_foreign_monitors(self, market: str, frame: pl.DataFrame) -> None:
+        """评估港股/美股股票实时价格监控规则,复用统一告警管道。"""
+        if self._app_state is None or frame.is_empty():
+            return
+        engine = getattr(self._app_state, "monitor_engine", None)
+        if engine is None or engine.rule_count == 0:
+            return
+        if not any(
+            rule.get("enabled", True) and rule.get("market", "cn") == market
+            for rule in engine.rules.values()
+        ):
+            return
+        columns = [c for c in ("symbol", "close", "change_pct", "name", "quote_ts", "date") if c in frame.columns]
+        eval_df = frame.select(columns).with_columns(pl.col("close").alias("raw_close"))
+        if "change_pct" not in eval_df.columns:
+            eval_df = eval_df.with_columns(pl.lit(None, dtype=pl.Float64).alias("change_pct"))
+        try:
+            rule_events = engine.evaluate(eval_df, asset_type="stock", market=market)
+            # 到期提醒是纯日历评估, 不依赖行情列; 与 A 股路径同源, 按天缓存防重复
+            rule_events = rule_events + engine.evaluate_date_rules()
+        except Exception:  # noqa: BLE001
+            logger.warning("%s 监控规则评估失败", market, exc_info=True)
+            return
+        if not rule_events:
+            return
+        alerts, _ = self._publish_monitor_events(rule_events, engine)
+        if alerts:
+            self._broadcast_alerts(alerts)
+            self._maybe_send_system_notifications(alerts)
+
+    def status(self, market: str = "cn") -> dict:
         """返回行情服务状态。"""
+        if market != "cn":
+            return self._market_status(market)
         age = (time.perf_counter() - self._fetch_time) * 1000 if self._fetch_time else -1
         mode = self.realtime_mode()
         phase = self._market_phase()
@@ -736,12 +911,15 @@ class QuoteService:
             "last_fetch_ms": round(self._fetched_at, 0) if self._fetched_at else None,
         }
 
-    def refresh(self) -> dict:
+    def refresh(self, market: str = "cn") -> dict:
         """手动触发一次行情拉取。
 
         午休/收盘定版阶段同样走边界确认: 避免盘后手动刷新把竞价前的陈旧收盘价
         重新写回当日分区, 覆盖盘后管道按官方日线重建的结果。
         """
+        if market != "cn":
+            self._fetch_foreign_quotes(market)
+            return self.status(market)
         phase = self._market_phase()
         is_final = phase in {"morning_final", "close_final"}
         self._fetch_quotes(
@@ -764,7 +942,7 @@ class QuoteService:
                 # 线程继续存活 + 分片 sleep, resume() 后即时恢复, 无需重启线程。
                 if not self._paused:
                     phase = self._market_phase()
-                    if self._should_fetch_for_phase(phase):
+                    if self.is_realtime_allowed() and self._should_fetch_for_phase(phase):
                         is_final = phase in {"morning_final", "close_final"}
                         ok = self._fetch_quotes(
                             final=is_final,
@@ -798,6 +976,14 @@ class QuoteService:
                                     logger.warning("%s 最终行情同步失败, 将继续重试", label)
                     else:
                         logger.debug("非轮询阶段(%s), 跳过行情轮询", phase)
+                    from app.markets import is_realtime_session, market_of
+
+                    markets = self._quote_demand.markets()
+                    if self._repo:
+                        markets.update(market_of(symbol) for symbol in self._quote_demand.symbols(self._repo.store.data_dir))
+                    for market in sorted(markets - {"cn"}):
+                        if is_realtime_session(market):
+                            self._fetch_foreign_quotes(market)
             except Exception as e:  # noqa: BLE001
                 logger.warning("行情轮询异常: %s", e)
 
@@ -1080,7 +1266,7 @@ class QuoteService:
         只更新展示缓存, 不写 daily/enriched、不评估监控 —— 防止收盘后数据源仍
         返回竞价前旧价时把陈旧收盘价固化到当日分区。
         """
-        from app.services import preferences
+        records = [record for record in records if not str(record.get("symbol") or "").upper().endswith((".HK", ".US"))]
         all_index_symbols = set(self._repo.get_index_symbol_set()) if self._repo else set()
         core_index_symbols = set(CORE_INDEX_SYMBOLS)
         all_index_symbols.update(core_index_symbols)
@@ -1586,47 +1772,9 @@ class QuoteService:
                     # 模拟盘钩子, 不进告警流 (留痕/SSE/系统通知/webhook/扩展格式化)。
                     from app.strategy.paper_watch import is_paper_watch_event
 
-                    paper_watch_events = [ev for ev in rule_events if is_paper_watch_event(ev)]
+                    cn_alerts, paper_watch_events = self._publish_monitor_events(rule_events, engine)
                     rule_events = [ev for ev in rule_events if not is_paper_watch_event(ev)]
-                    if rule_events:
-                        rule_events = self._format_extension_notifications(rule_events)
-                        # 落盘到 alerts.jsonl
-                        try:
-                            from app.services import alert_store
-                            alert_store.append_many(
-                                self._app_state.repo.store.data_dir, rule_events,
-                            )
-                        except Exception as e:  # noqa: BLE001
-                            logger.warning("告警落盘失败: %s", e)
-                        # 转为 SSE 推送格式 (兼容旧 alert schema)
-                        for ev in rule_events:
-                            alert = {
-                                "source": ev["source"],
-                                "type": ev["type"],
-                                "rule_id": ev.get("rule_id"),
-                                "strategy_id": ev.get("strategy_id") if ev["source"] == "strategy" else None,
-                                "symbol": ev["symbol"],
-                                "name": ev["name"],
-                                "message": ev["message"],
-                                "price": ev["price"],
-                                "change_pct": ev["change_pct"],
-                                "signals": ev["signals"],
-                                "severity": ev.get("severity", "info"),
-                                "conditions": ev.get("conditions") or [],
-                                "logic": ev.get("logic") or "and",
-                            }
-                            for key in (
-                                "sector_kind", "sector_key", "sector_name",
-                                "sector_source_field", "sector_value", "sector_level",
-                                "window_change_pct", "coverage_ratio", "valid_count",
-                                "total_count", "up_count", "down_count", "leader",
-                                "abnormal_window", "abnormal_value", "abnormal_threshold",
-                                "abnormal_closeness", "volume_delta", "volume_delta_span",
-                                "volume_delta_amount",
-                            ):
-                                if key in ev:
-                                    alert[key] = ev[key]
-                            all_alerts.append(alert)
+                    all_alerts.extend(cn_alerts)
 
             # 策略页实时回显: 不写文件 (实时行情每轮更新 enriched, 写文件会被 read_cache
             # 的 mtime 校验判过期, 反复读不到)。监控引擎本轮已算出的结果存在内存
@@ -1642,11 +1790,6 @@ class QuoteService:
                 # 系统通知 (可选通道, 由 preferences 开关控制)。
                 # cooldown 去重已在 MonitorRuleEngine 做过, 这里只负责转发。
                 self._maybe_send_system_notifications(all_alerts)
-
-            # Webhook 推送 (飞书等外部 IM, 由规则 webhook_channels 指定渠道)。
-            # 紧随系统通知, 同样静默降级不阻断主流程。
-            if rule_events:
-                self._maybe_send_webhook(rule_events, engine)
 
             # 模拟盘钩子: 与监控评估同频 —— ① 用同一份实时快照撮合 pending 即时单;
             # ② rule_events 喂给自动跟单规则触发自动下单。逐账户执行 (账户间规则与订单隔离)。
@@ -1688,6 +1831,56 @@ class QuoteService:
 
         except Exception as e:  # noqa: BLE001
             logger.warning("监控评估失败: %s", e)
+
+    def _publish_monitor_events(self, rule_events: list[dict], engine) -> tuple[list[dict], list[dict]]:
+        """落盘规则事件并组装 SSE 告警, 返回 (alerts, paper_watch_events)。
+
+        模拟盘合成事件不进告警流, 单独返回供模拟盘钩子使用; 告警由调用方广播。
+        """
+        from app.strategy.paper_watch import is_paper_watch_event
+
+        paper_watch_events = [ev for ev in rule_events if is_paper_watch_event(ev)]
+        rule_events = [ev for ev in rule_events if not is_paper_watch_event(ev)]
+        if not rule_events:
+            return [], paper_watch_events
+        rule_events = self._format_extension_notifications(rule_events)
+        try:
+            from app.services import alert_store
+            alert_store.append_many(self._app_state.repo.store.data_dir, rule_events)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("告警落盘失败: %s", e)
+        alerts: list[dict] = []
+        for ev in rule_events:
+            alert = {
+                "source": ev["source"],
+                "type": ev["type"],
+                "rule_id": ev.get("rule_id"),
+                "strategy_id": ev.get("strategy_id") if ev["source"] == "strategy" else None,
+                "symbol": ev["symbol"],
+                "name": ev["name"],
+                "message": ev["message"],
+                "price": ev["price"],
+                "change_pct": ev["change_pct"],
+                "signals": ev["signals"],
+                "severity": ev.get("severity", "info"),
+                "conditions": ev.get("conditions") or [],
+                "logic": ev.get("logic") or "and",
+                "market": ev.get("market", "cn"),
+            }
+            for key in (
+                "sector_kind", "sector_key", "sector_name",
+                "sector_source_field", "sector_value", "sector_level",
+                "window_change_pct", "coverage_ratio", "valid_count",
+                "total_count", "up_count", "down_count", "leader",
+                "abnormal_window", "abnormal_value", "abnormal_threshold",
+                "abnormal_closeness", "volume_delta", "volume_delta_span",
+                "volume_delta_amount",
+            ):
+                if key in ev:
+                    alert[key] = ev[key]
+            alerts.append(alert)
+        self._maybe_send_webhook(rule_events, engine)
+        return alerts, paper_watch_events
 
     def _format_extension_notifications(self, events: list[dict]) -> list[dict]:
         """Apply optional copy formatters after evaluation and before every output channel."""

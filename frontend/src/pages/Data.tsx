@@ -34,10 +34,12 @@ import {
 import { useToggleRealtimeQuotes, useUpdateQuoteInterval } from '@/lib/useSharedMutations'
 import { MissingCapChip, routeCap, routeCapUsable, routeProviderDisplay, type RouteCapId } from '@/lib/capability-labels'
 import { QK, DAILY_DATA_QUERY_PREFIXES } from '@/lib/queryKeys'
+import { useMarket } from '@/lib/market'
 import { PageHeader } from '@/components/PageHeader'
 import { useAdjFactorSyncGate } from '@/components/AdjFactorSyncGate'
 import { formatScheduleDatePart, formatScheduleTimePart, isToday } from '@/lib/format'
 import { findDataSource } from '@/lib/dataSources'
+import { MarketDataSources } from '@/components/data/MarketDataSources'
 
 // 拆分出的子组件
 import { StatCard, type FieldTab, type CapLimitValue } from '@/components/data/StatCard'
@@ -64,6 +66,7 @@ import { EditExtDialog } from '@/components/ext-data/EditExtDialog'
 import { ExtConfigImportDialog } from '@/components/ext-data/ExtConfigTransfer'
 
 export function Data() {
+  const { market, label } = useMarket()
   const qc = useQueryClient()
   const [activeJobId, setActiveJobId] = useState<string | null>(null)
   const startTime = useRef<number | null>(null)
@@ -108,7 +111,7 @@ export function Data() {
   })
 
   const startSync = useMutation({
-    mutationFn: api.pipelineRun,
+    mutationFn: () => market === 'cn' ? api.pipelineRun() : api.pipelineRunMarket(market),
     onSuccess: ({ job_id }) => {
       setActiveJobId(job_id)
       startTime.current = Date.now()
@@ -200,14 +203,16 @@ export function Data() {
     staleTime: 60_000,
   })
   const activeProvider = prefs.data?.daily_data_provider || 'tickflow'
-  const activeDataSourceName = activeProvider === 'tickflow'
-    ? 'TickFlow'
-    : (findDataSource(dataSources.data, activeProvider)?.display_name || activeProvider)
 
   // —— 能力路由门控 (全项目统一判定) ——
   // usable = 生效源当前能否提供该能力 (含插件/自定义源; TickFlow 档位不足则不可用),
   // 区别于 useCapabilities 的 TickFlow 套餐视角。矩阵未加载时回退套餐视角, 避免首屏闪烁。
   const matrix = useCapabilityMatrix()
+  const marketMatrix = useCapabilityMatrix(market)
+  const activeDataSourceName = market !== 'cn'
+    ? marketMatrix.data?.capabilities.find(route => route.id === 'daily')?.effective_display ?? '当前市场来源待确认'
+    : activeProvider === 'tickflow' ? 'TickFlow'
+      : (findDataSource(dataSources.data, activeProvider)?.display_name || activeProvider)
   const tfCaps = caps.data?.capabilities
   const usableOr = (id: RouteCapId, tfHas: boolean) => routeCapUsable(matrix.data, id) ?? tfHas
   // 合并视角 caps: 套餐限额键位 + 路由可用性覆盖, 卡片徽章/显隐/设置弹窗共用
@@ -260,8 +265,8 @@ export function Data() {
   const updateInterval = useUpdateQuoteInterval()
 
   const realtimeEnabled = prefs.data?.realtime_quotes_enabled ?? false
-  const quoteStatus = useQuoteStatus()
-  const toggleQuote = useToggleRealtimeQuotes()
+  const quoteStatus = useQuoteStatus({ market })
+  const toggleQuote = useToggleRealtimeQuotes(market)
 
   // 路由感知能力门控: 矩阵判定生效源可用性, 未加载回退套餐视角
   const hasAdjCap = usableOr('adj_factor', !!tfCaps?.['adj_factor'])
@@ -328,6 +333,10 @@ export function Data() {
   const isLoading = status.isLoading
   const isRunning = job.data?.status === 'running' || job.data?.status === 'pending'
   const isStarting = startSync.isPending
+  const marketSyncBlocked = market !== 'cn' && (
+    marketMatrix.isFetching
+    || !marketMatrix.data?.capabilities.find(route => route.id === 'daily')?.usable
+  )
   // 契约 (与 Dashboard/回测页的 stats_pending 同族): busy 降级 (预热/同步/
   // 修复期间) 统计为 null = 未知 → 按有数据对待, 不误禁"修复数据"; 非 busy
   // 的 null = 表确为空 (后端空表返回 null 而非 rows:0) → 显示首装引导。
@@ -610,12 +619,13 @@ export function Data() {
       <div ref={topRef} />
       <PageHeader
         title="数据"
-        subtitle="本地数据画像 · 同步状态 · 历史记录"
+        subtitle={market === 'cn' ? '本地数据画像 · 同步状态 · 历史记录' : `${label}同步 · 下方数据画像为A股统计`}
         right={
           <div className="flex items-center gap-3">
             <button
-              onClick={() => adjGate.guard(() => startSync.mutate())}
-              disabled={isStarting}
+              onClick={() => market === 'cn' ? adjGate.guard(() => startSync.mutate()) : startSync.mutate()}
+              disabled={isStarting || marketSyncBlocked}
+              title={marketSyncBlocked ? '请先配置可用的当前市场日K来源' : undefined}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-btn bg-gradient-to-r from-accent/25 to-accent/10 border border-accent/30 text-accent text-xs font-medium hover:from-accent/35 hover:to-accent/20 disabled:opacity-40 transition-all duration-150 ${
                 !hasData && !isLoading && !isStarting && !isRunning ? 'animate-breath-sync' : ''
               }`}
@@ -625,7 +635,7 @@ export function Data() {
               ) : (
                 <Play className="h-3.5 w-3.5" />
               )}
-              {isStarting ? '启动中…' : isRunning ? '同步中…' : '立即同步'}
+              {isStarting ? '启动中…' : isRunning ? '同步中…' : `${label}同步`}
             </button>
             {isRunning && !!activeJobId && (
               <button
@@ -700,6 +710,7 @@ export function Data() {
       />
 
       <div className="mx-auto px-8 py-6 space-y-6 max-w-6xl">
+        <MarketDataSources />
         {/* 无 Key 提示 —— 非阻断: 历史日K走免费通道, 实时等能力取决于所选数据源 */}
         {isNoKey && (
           <div className="flex items-center gap-2 rounded-card border border-border bg-elevated/40 px-3 py-2 text-xs">
@@ -752,7 +763,7 @@ export function Data() {
           <div className="rounded-card border border-border bg-surface p-4">
             <div className="flex items-center gap-2 mb-3">
               <Calendar className="h-4 w-4 text-secondary" />
-              <h3 className="text-sm font-medium text-foreground">自动调度</h3>
+              <h3 className="text-sm font-medium text-foreground">{market === 'cn' ? '自动调度' : '自动调度（A股）'}</h3>
             </div>
             {isLoading ? (
               <div className="space-y-2">

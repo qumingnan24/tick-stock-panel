@@ -19,6 +19,8 @@ import { PageHeader } from '@/components/PageHeader'
 import { StockPreviewDialog } from '@/components/StockPreviewDialog'
 import { ExtensionSlot } from '@/extensions/ExtensionSlot'
 import { useQuoteStatus } from '@/lib/useSharedQueries'
+import { useMarket, type Market } from '@/lib/market'
+import { MarketNotSupportedHint } from '@/components/MarketNotSupported'
 
 /**
  * 异动监控 — 全时段异动中心, 按交易时间线分三个 tab:
@@ -75,6 +77,13 @@ const SIGNAL_META: Record<IntradaySignalKey, { label: string; cls: string }> = {
 }
 
 export function AbnormalMoves() {
+  const { market } = useMarket()
+  return <AbnormalMarket key={market} />
+}
+
+function AbnormalMarket() {
+  const { market, label } = useMarket()
+  const isCn = market === 'cn'
   const [tab, setTab] = useState<AbnormalTab>('intraday')
   // navList: 弹窗切股的候选列表, 打开详情时由来源 tab 一并给出
   const [preview, setPreview] = useState<{ symbol: string; name: string; navList: NavItem[] } | null>(null)
@@ -93,17 +102,17 @@ export function AbnormalMoves() {
     <div className="flex h-full min-h-0 flex-col">
       <div className="shrink-0">
         <PageHeader
-          title="异动监控"
-          subtitle="竞价 · 盘中 · 偏移 · 全时段异动中心"
+          title={isCn ? '异动监控' : `异动监控 · ${label}`}
+          subtitle={isCn ? '竞价 · 盘中 · 偏移 · 全时段异动中心' : '当前市场日线量价观察 · 不支持的功能会明确提示'}
           right={
-            <Link
+            isCn ? <Link
               to="/monitor"
               className="inline-flex h-7 items-center gap-1 rounded border border-border bg-base px-2 text-[11px] text-secondary transition-colors hover:text-foreground"
               title="在监控中心创建「异动监控」规则: 后台持续评估, 触发时统一走触发记录/站内通知/外部渠道推送, 无需保持本页打开"
             >
               <Settings2 className="h-3 w-3" />
               告警规则
-            </Link>
+            </Link> : <span className="text-[11px] text-muted">后台异动告警暂不支持</span>
           }
         />
       </div>
@@ -127,21 +136,25 @@ export function AbnormalMoves() {
                 }`}
               >
                 <Icon className="h-3.5 w-3.5" />
-                {t.label}
+                {!isCn && t.key === 'intraday' ? '量价异动' : t.label}
               </button>
             )
           })}
         </div>
-        <span className="min-w-0 truncate text-[10px] text-muted">{TAB_META.find(t => t.key === tab)?.desc}</span>
+        <span className="min-w-0 truncate text-[10px] text-muted">{isCn ? TAB_META.find(t => t.key === tab)?.desc : tab === 'intraday' ? '本地日K · 新高 / 新低 / 放量' : '当前市场暂不支持此功能'}</span>
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col px-5 pb-4 pt-3">
-        {tab === 'auction' && <AuctionView onOpenStock={openStock} />}
+        {tab === 'auction' && (isCn ? <AuctionView onOpenStock={openStock} /> : (
+          <MarketNotSupportedHint pageName="竞价异动" reason="当前竞价数据源与扫描规则仅覆盖A股，不使用A股名单替代" showGuide={false} />
+        ))}
         {tab === 'intraday' && (
           <IntradayView onPreview={(r, navList) => openStock(r.symbol, r.name ?? undefined, navList)} />
         )}
         {tab === 'deviation' && (
-          <DeviationView onPreview={(r, navList) => openStock(r.symbol, r.name ?? undefined, navList)} />
+          isCn ? <DeviationView onPreview={(r, navList) => openStock(r.symbol, r.name ?? undefined, navList)} /> : (
+            <MarketNotSupportedHint pageName="偏移异动" reason="当前为A股监管偏移规则，不适用于港美股" showGuide={false} />
+          )
         )}
       </div>
 
@@ -361,37 +374,41 @@ function BenchmarkCard({ q, onOpenStock }: {
 function IntradayView({ onPreview }: {
   onPreview: (r: AbnormalIntradayRow, navList?: NavItem[]) => void
 }) {
+  const { market } = useMarket()
+  const isCn = market === 'cn'
   const [sigFilter, setSigFilter] = useState<'all' | IntradaySignalKey>('all')
   const [boardFilter, setBoardFilter] = useState<'all' | (typeof BOARDS)[number]>('all')
   const [query, setQuery] = useState('')
   const [excludeSt, setExcludeSt] = useState(true)
 
   // 交易时段感知 (共享 Layout 的同 key 缓存, 无额外请求): 非交易时段停轮询
-  const { data: quoteStatus } = useQuoteStatus()
+  const { data: quoteStatus } = useQuoteStatus({ market })
   const q = useQuery({
-    queryKey: QK.abnormalIntraday(500),
-    queryFn: () => api.abnormalIntraday(500),
+    queryKey: QK.abnormalIntraday(500, market),
+    queryFn: () => api.abnormalIntraday(500, market),
     // 非交易时段盘中信号不变, 60s → 5min 兜底 (开盘后自动恢复); 字段缺失保持原频率
-    refetchInterval: () => (quoteStatus?.is_trading_hours === false ? 300_000 : REFRESH_MS),
+    refetchInterval: () => (!isCn || quoteStatus?.is_trading_hours === false ? 300_000 : REFRESH_MS),
   })
-  const data = q.data
+  const incompatible = !isCn && q.isSuccess && (q.data?.market !== market || q.data?.basis !== 'daily')
+  const data = incompatible ? undefined : q.data
   const counts = data?.counts ?? {}
+  const signalKeys = isCn ? SIGNAL_KEYS : (data?.supported_signals ?? []).filter(key => ['new_high', 'new_low', 'volume_surge'].includes(key))
 
   const rows = useMemo(() => {
     let list = data?.rows ?? []
     if (sigFilter !== 'all') list = list.filter(r => r.signals.includes(sigFilter))
-    if (boardFilter !== 'all') {
+    if (isCn && boardFilter !== 'all') {
       // boardTag: 创/科/北有徽章, 主板返回 null
       const want = boardFilter === '主板' ? null
         : boardFilter === '创业板' ? '创'
           : boardFilter === '科创板' ? '科' : '北'
       list = list.filter(r => (boardTag(r.symbol)?.label ?? null) === want)
     }
-    if (excludeSt) list = list.filter(r => !(r.name ?? '').toUpperCase().includes('ST'))
+    if (isCn && excludeSt) list = list.filter(r => !(r.name ?? '').toUpperCase().includes('ST'))
     const s = query.trim().toLowerCase()
     if (s) list = list.filter(r => `${r.symbol} ${r.name ?? ''}`.toLowerCase().includes(s))
     return list
-  }, [data, sigFilter, boardFilter, excludeSt, query])
+  }, [data, sigFilter, boardFilter, excludeSt, query, isCn])
 
   // 切股导航列表: 当前筛选后的行序
   const navItems = useMemo(() => toNavItems(rows), [rows])
@@ -404,10 +421,18 @@ function IntradayView({ onPreview }: {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3">
+      {!isCn && (
+        <div role="status" className="shrink-0 rounded-card border border-warning/30 bg-warning/5 px-3 py-2 text-xs leading-relaxed text-secondary">
+          {incompatible ? '后端尚未加载当前市场异动适配，请重启后端并刷新；不会展示A股结果。' : data?.notice ?? '当前为本地日K量价观察，不是盘中实时或全市场快照；竞价、监管偏移和后台异动告警暂不支持。'}
+          {data?.sample_count != null && <span className="ml-2">本地样本 {data.sample_count}只。</span>}
+          {!!data?.missing_signals?.length && <span className="ml-2">当前未提供：{data.missing_signals.map(key => SIGNAL_META[key]?.label ?? key).join('、')}。</span>}
+          <Link to="/data" className="ml-2 text-accent">检查当前市场数据</Link>
+        </div>
+      )}
       {/* 信号筛选 chips (带各类型计数) + 工具行 — 单行横向滚动, 不折行 */}
       <div className="flex shrink-0 flex-nowrap items-center gap-1.5 overflow-x-auto pb-0.5 [&>*]:shrink-0">
         <SigChip active={sigFilter === 'all'} onClick={() => setSigFilter('all')} label="全部" count={total} />
-        {SIGNAL_KEYS.map(k => (
+        {signalKeys.map(k => (
           <SigChip
             key={k}
             active={sigFilter === k}
@@ -422,14 +447,14 @@ function IntradayView({ onPreview }: {
           {q.isFetching && ' · 更新中…'}
         </span>
         <div className="ml-auto flex items-center gap-2">
-          <SegmentedControl
+          {isCn && <SegmentedControl
             value={boardFilter}
             onChange={v => setBoardFilter(v)}
             options={[
               { value: 'all' as const, label: '全板块' },
               ...BOARDS.map(b => ({ value: b, label: b })),
             ]}
-          />
+          />}
           <button
             type="button"
             onClick={() => q.refetch()}
@@ -439,10 +464,10 @@ function IntradayView({ onPreview }: {
             <RefreshCw className={`h-3 w-3 ${q.isFetching ? 'animate-spin' : ''}`} />
             刷新
           </button>
-          <label className="flex items-center gap-1.5 text-[11px] text-secondary" title="过滤 ST/*ST 风险警示股票">
+          {isCn && <label className="flex items-center gap-1.5 text-[11px] text-secondary" title="过滤 ST/*ST 风险警示股票">
             <input type="checkbox" checked={excludeSt} onChange={e => setExcludeSt(e.target.checked)} className="h-3 w-3 accent-accent" />
             过滤ST
-          </label>
+          </label>}
           <div className="relative">
             <Search className="absolute left-2 top-1.5 h-3.5 w-3.5 text-muted" />
             <input
@@ -462,8 +487,8 @@ function IntradayView({ onPreview }: {
             <tr className="border-b border-border text-[10px] uppercase tracking-wider text-muted">
               <th className="w-10 px-2 py-2 text-right">#</th>
               <th className="px-2 py-2 text-left">代码 / 名称</th>
-              <th className="px-2 py-2 text-right">现价</th>
-              <th className="px-2 py-2 text-right">今日</th>
+              <th className="px-2 py-2 text-right">{isCn ? '现价' : '日线收盘'}</th>
+              <th className="px-2 py-2 text-right">{isCn ? '今日' : '日涨跌'}</th>
               <th className="px-2 py-2 text-left">信号</th>
               <th className="px-2 py-2 text-right" title="当日成交量 / 前5日平均成交量">量比</th>
               <th className="px-2 py-2 text-right" title="当日高低价差 / 前收盘价">振幅</th>
@@ -472,7 +497,7 @@ function IntradayView({ onPreview }: {
           </thead>
           <tbody>
             {q.isLoading ? (
-              <tr><td colSpan={8} className="px-3 py-10 text-center text-muted">正在加载盘中信号…</td></tr>
+              <tr><td colSpan={8} className="px-3 py-10 text-center text-muted">{isCn ? '正在加载盘中信号…' : '正在加载量价信号…'}</td></tr>
             ) : q.isError ? (
               <tr>
                 <td colSpan={8} className="px-3 py-10 text-center">
@@ -491,10 +516,10 @@ function IntradayView({ onPreview }: {
                 </td>
               </tr>
             ) : rows.length === 0 ? (
-              <tr><td colSpan={8} className="px-3 py-10 text-center text-muted">{data ? '当前筛选下没有命中标的' : '暂无数据'}</td></tr>
+              <tr><td colSpan={8} className="px-3 py-10 text-center text-muted">{!isCn && data?.sample_count === 0 ? '当前市场暂无日K样本，请前往数据页同步' : !isCn && data?.supported_signals?.length === 0 ? '当前市场缺少可用量价信号' : data ? '当前筛选下没有命中标的' : '暂无数据'}</td></tr>
             ) : (
               rows.map((r, i) => (
-                <IntradayRowView key={r.symbol} row={r} rank={i + 1} onPreview={handlePreviewRow} />
+                <IntradayRowView key={r.symbol} row={r} rank={i + 1} onPreview={handlePreviewRow} market={market} />
               ))
             )}
           </tbody>
@@ -528,12 +553,13 @@ function SigChip({ active, onClick, label, count, cls }: {
   )
 }
 
-const IntradayRowView = memo(function IntradayRowView({ row, rank, onPreview }: {
+const IntradayRowView = memo(function IntradayRowView({ row, rank, onPreview, market }: {
   row: AbnormalIntradayRow
   rank: number
   onPreview: (row: AbnormalIntradayRow) => void
+  market: Market
 }) {
-  const board = boardTag(row.symbol)
+  const board = market === 'cn' ? boardTag(row.symbol) : null
   const clu = row.consecutive_limit_ups ?? 0
   return (
     <tr className="group border-b border-border/40 transition-colors last:border-0 hover:bg-elevated/50">
@@ -552,7 +578,7 @@ const IntradayRowView = memo(function IntradayRowView({ row, rank, onPreview }: 
               {board.label}
             </span>
           )}
-          {clu > 1 && (
+          {market === 'cn' && clu > 1 && (
             <span className="shrink-0 rounded border border-amber-500/30 bg-amber-500/10 px-1 text-[9px] font-bold leading-tight text-amber-500" title={`连续 ${clu} 日涨停`}>
               {clu}连板
             </span>

@@ -84,6 +84,7 @@ def list_recent(
     limit: int = MAX_RECORDS,
     source: str | None = None,
     type: str | None = None,
+    market: str | None = None,
 ) -> list[dict]:
     """读取近 N 天记录,按时间倒序,支持按 source/type 过滤。
 
@@ -111,6 +112,8 @@ def list_recent(
                     continue
                 if type and ev.get("type") != type:
                     continue
+                if market and ev.get("market", "cn") != market:
+                    continue
                 out.append(ev)
     except Exception as e:
         logger.warning("alert_store read failed: %s", e)
@@ -120,20 +123,45 @@ def list_recent(
     return out[:limit]
 
 
-def clear(data_dir: Path) -> int:
-    """清空全部记录,返回清除的条数。"""
+def clear(data_dir: Path, market: str | None = None) -> int:
+    """清空记录 (可指定市场), 返回清除的条数。"""
     with _lock:
         p = _path(data_dir)
         if not p.exists():
             return 0
-        count = 0
+        kept: list[dict] = []
+        removed = 0
         try:
             with p.open("r", encoding="utf-8") as f:
-                count = sum(1 for line in f if line.strip())
-        except Exception:
-            pass
-        p.write_text("", encoding="utf-8")
-        return count
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    if market is None:
+                        removed += 1
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except ValueError:
+                        removed += 1
+                        continue
+                    if ev.get("market", "cn") == market:
+                        removed += 1
+                    else:
+                        kept.append(ev)
+        except OSError:
+            return 0
+        if market is None:
+            p.write_text("", encoding="utf-8")
+            return removed
+        try:
+            with p.open("w", encoding="utf-8") as f:
+                for ev in kept:
+                    f.write(json.dumps(ev, ensure_ascii=False) + "\n")
+        except OSError as e:
+            logger.warning("alert_store clear write failed: %s", e)
+            return 0
+        return removed
 
 
 def delete_one(data_dir: Path, ts: int) -> bool:
@@ -177,15 +205,28 @@ def delete_one(data_dir: Path, ts: int) -> bool:
         return True
 
 
-def count(data_dir: Path) -> int:
-    """返回当前记录总数。持锁读, 防与整文件重写并发。"""
+def count(data_dir: Path, market: str | None = None) -> int:
+    """返回记录总数 (可指定市场)。持锁读, 防与整文件重写并发。"""
     p = _path(data_dir)
     if not p.exists():
         return 0
     try:
         with _lock, p.open("r", encoding="utf-8") as f:
-            return sum(1 for line in f if line.strip())
-    except Exception:
+            if market is None:
+                return sum(1 for line in f if line.strip())
+            total = 0
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if ev.get("market", "cn") == market:
+                    total += 1
+            return total
+    except OSError:
         return 0
 
 

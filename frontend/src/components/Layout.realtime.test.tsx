@@ -10,6 +10,7 @@ import { QK } from '@/lib/queryKeys'
 import { storage } from '@/lib/storage'
 import type { ColumnConfig } from '@/lib/stock-info-fields'
 import { toast } from '@/components/Toast'
+import { MarketProvider } from '@/lib/market'
 
 const layoutMocks = vi.hoisted(() => ({
   desktop: true,
@@ -23,6 +24,10 @@ vi.mock('@/lib/api', () => ({ api: {
   })),
   analysisMenus: vi.fn(async () => ({ items: [] })),
   indexQuotes: vi.fn(async () => ({ rows: [] })),
+  indicesMarketList: vi.fn(async () => ({ results: [{ symbol: 'SPX', name: '标普500' }] })),
+  indicesMarketQuotes: vi.fn(async () => ({ rows: [{ symbol: 'SPX', last_price: 6000, change_pct: 1 }] })),
+  subscribeQuotes: vi.fn(async () => ({ lease_seconds: 90 })),
+  unsubscribeQuotes: vi.fn(async () => ({})),
   watchlistGroups: vi.fn(async () => ({ groups: [] })),
   watchlistList: vi.fn(async () => ({ symbols: [] })),
   watchlistEnriched: vi.fn(async () => ({ rows: [] })),
@@ -65,6 +70,27 @@ vi.mock('@/components/stock-analysis/StockAnalysisBubble', () => ({ StockAnalysi
 let host: HTMLDivElement
 let root: Root
 let client: QueryClient
+
+it('switches the sidebar quote status, indices and worker lease with the selected market', async () => {
+  vi.mocked(api.quoteStatus).mockImplementation(async (market = 'cn') => ({
+    enabled: false, running: false, paused: false, is_trading_hours: false,
+    mode: 'watchlist', realtime_allowed: true, provider: market === 'us' ? 'foreign' : 'fuyao',
+  } as Awaited<ReturnType<typeof api.quoteStatus>>))
+  await act(async () => root.render(<MemoryRouter><QueryClientProvider client={client}>
+    <MarketProvider><Layout /></MarketProvider>
+  </QueryClientProvider></MemoryRouter>))
+  const us = [...host.querySelectorAll('button')].find(button => button.textContent === '美股')!
+  expect(us).toBeDefined()
+  await act(async () => us.click())
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  expect(host.textContent).toContain('美股实时行情')
+  expect(host.textContent).toContain('标普500')
+  expect(host.textContent).not.toContain('上证指数')
+  expect(api.quoteStatus).toHaveBeenCalledWith('us')
+  expect(api.indicesMarketQuotes).toHaveBeenCalledWith('us')
+  expect(vi.mocked(api.subscribeQuotes).mock.calls.at(-1)?.slice(1)).toEqual([[], 'us'])
+  expect(client.getQueryCache().find({ queryKey: QK.quoteStatusMarket('us'), exact: true })).toBeDefined()
+})
 
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })

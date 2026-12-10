@@ -554,6 +554,15 @@ export interface OverviewDimensionRankItem {
 }
 
 export interface OverviewMarket {
+  market?: 'cn' | 'hk' | 'us'
+  coverage?: {
+    expected: number | null
+    covered: number
+    observed: number
+    status: 'complete' | 'partial' | 'unknown'
+    pct: number | null
+    latest_date: string | null
+  }
   as_of: string | null
   quote_status: {
     enabled?: boolean
@@ -568,6 +577,7 @@ export interface OverviewMarket {
     up: number
     down: number
     flat: number
+    unknown?: number
     up_pct: number
     down_pct: number
     avg_pct?: number | null
@@ -575,14 +585,21 @@ export interface OverviewMarket {
     strong_up?: number
     strong_down?: number
   }
-  amount: { total: number; avg: number }
-  boards: { board: string; count: number; up: number; down: number; up_pct: number; amount: number }[]
+  amount: { total: number | null; avg: number | null; observed_total?: number; available?: number }
+  boards: { board: string; count: number; up: number; down: number; up_pct: number; amount: number | null }[]
   limit: { limit_up: number; broken: number; failed: number; limit_down: number; max_boards: number; seal_rate?: number; tiers: { boards: number; count: number; stocks?: { symbol: string; name?: string; amount?: number }[] }[]; sealed_ready?: boolean; fake_up?: number; fake_down?: number }
   distribution: { label: string; count: number; pct: number }[]
-  trend: { above_ma5: number; above_ma20: number; above_ma60: number; above_ma5_pct: number; above_ma20_pct: number; above_ma60_pct: number; new_high: number; new_low: number }
-  activity: { avg_turnover: number; high_turnover: number; high_vol_ratio: number; vol_ratio: number }
+  trend: { above_ma5: number; above_ma20: number; above_ma60: number; above_ma5_pct: number | null; above_ma20_pct: number | null; above_ma60_pct: number | null; new_high: number; new_low: number }
+  activity: { avg_turnover: number | null; high_turnover: number | null; high_vol_ratio: number | null; vol_ratio: number | null }
   radar: { key: string; label: string; value: number }[]
-  emotion: { score: number; label: string }
+  emotion: {
+    score: number | null
+    label: string
+    sample_score?: number | null
+    scope?: 'market' | 'sample' | 'unavailable'
+    sample_size?: number
+    reason?: string
+  }
   top_gainers: MarketSnapshotRow[]
   top_losers: MarketSnapshotRow[]
   turnover_leaders: MarketSnapshotRow[]
@@ -1167,6 +1184,12 @@ export interface AbnormalIntradayRow {
 }
 
 export interface AbnormalIntradayPayload {
+  market?: 'cn' | 'hk' | 'us'
+  basis?: 'daily'
+  sample_count?: number
+  supported_signals?: IntradaySignalKey[]
+  missing_signals?: IntradaySignalKey[]
+  notice?: string
   cache_date?: string | null
   counts?: Partial<Record<IntradaySignalKey, number>>
   rows?: AbnormalIntradayRow[]
@@ -1174,6 +1197,7 @@ export interface AbnormalIntradayPayload {
 
 export interface MonitorRule {
   id: string
+  market?: 'cn' | 'hk' | 'us'
   name: string
   enabled: boolean
   type: 'strategy' | 'signal' | 'price' | 'market' | 'ladder' | 'sector' | 'abnormal' | 'volume_delta' | 'date'
@@ -1218,6 +1242,17 @@ export interface MonitorRule {
   lot_id?: string               // 由「持仓提醒」页生成的规则, 托管在批次页 (监控中心只读)
 }
 
+// 手续费交易记录: 每笔买入/卖出各一条, 固定金额与股数无关
+export interface LotFeeRecord {
+  id: string
+  kind: 'buy' | 'sell'
+  amount: number
+  qty: number   // 本次交易的股数 (买入增加持仓, 卖出减少持仓)
+  price?: number | null   // 成交价 (卖出按此价计已实现盈亏, 未填按现价)
+  date?: string | null
+  note?: string | null
+}
+
 // 批次登记 (薄批次, 页面名"持仓提醒") — 只作监控规则生成的载体, 不做任何会计
 export interface Lot {
   id: string
@@ -1227,8 +1262,15 @@ export interface Lot {
   buy_date?: string | null
   target_pct: number
   stop_pct: number
+  target_mode?: 'pct' | 'price'   // 止盈输入口径: 百分比 / 价格 (价格由前端按成本价换算成百分比保存)
+  stop_mode?: 'pct' | 'price'     // 止损输入口径: 百分比 / 止跌价
   remind_date?: string | null
   lead_days: number
+  fee_mode?: 'fixed' | 'variable'   // 目前仅支持 fixed
+  buy_fee?: number                  // 固定买入手续费 (每笔买入)
+  sell_fee?: number                 // 固定卖出手续费 (每笔卖出)
+  sell_count?: number               // 已卖出笔数 (每笔各收一次固定手续费)
+  fee_records?: LotFeeRecord[]      // 交易手续费记录 (新口径, 每笔一条)
   created_at?: string
 }
 
@@ -1440,6 +1482,7 @@ export interface MonitorRuleOptions {
 
 export interface AlertEvent {
   ts: number
+  market?: string
   rule_id?: string
   rule_name?: string
   source: string
@@ -1491,7 +1534,7 @@ export interface LimitLadderStock {
   change_pct?: number | null
   consecutive_limit_ups?: number | null
   consecutive_limit_downs?: number | null
-  status?: 'limit_up' | 'broken' | 'failed' | 'limit_down' | 'recovery' | null
+  status?: 'limit_up' | 'broken' | 'failed' | 'limit_down' | 'recovery' | 'high' | 'momentum' | 'volume' | null
   /** 五档 sealed: real=真封板, fake=假涨停(已归炸板), pending=待确认, null=降级/无能力 */
   sealed_status?: 'real' | 'fake' | 'pending' | null
   /** 封单量(买一/卖一量), 仅真封板有值 */
@@ -2335,6 +2378,7 @@ export interface CapabilityRoute {
 }
 
 export interface CapabilityMatrix {
+  market?: string
   tickflow_tier?: string                           // TickFlow 当前档位基础名 (none/free/...)
   capabilities: CapabilityRoute[]
 }
@@ -3141,6 +3185,11 @@ export const api = {
     }),
   dataSources: () => request<DataSourcesResponse>('/api/settings/data-sources'),
   capabilityMatrix: () => request<CapabilityMatrix>('/api/settings/capability-matrix'),
+  marketCapabilityMatrix: (market: string) => request<CapabilityMatrix>(`/api/settings/capability-matrix?market=${market}`),
+  updateMarketDataProviders: (market: string, providers: Record<string, string>) =>
+    request<CapabilityMatrix>('/api/settings/preferences/market-data-providers', {
+      method: 'PUT', body: JSON.stringify({ market, providers }),
+    }),
   dataSource: (name: string) => request<CustomSourceConfig>(`/api/settings/data-sources/${encodeURIComponent(name)}`),
   saveDataSource: (config: CustomSourceConfig) =>
     request<DataSourcesResponse>('/api/settings/data-sources', {
@@ -3295,10 +3344,10 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ symbols }),
     }),
-  updateRealtimeQuotes: (enabled: boolean) =>
+  updateRealtimeQuotes: (enabled: boolean, market = 'cn') =>
     request<{ realtime_quotes_enabled: boolean; realtime_allowed?: boolean; mode?: string; error?: string }>('/api/settings/preferences/realtime-quotes', {
       method: 'PUT',
-      body: JSON.stringify({ realtime_quotes_enabled: enabled }),
+      body: JSON.stringify({ realtime_quotes_enabled: enabled, market }),
     }),
   updateRealtimeQuoteScope: (cfg: Partial<Pick<Preferences, 'realtime_pull_stock' | 'realtime_pull_etf'>>) =>
     request<Partial<Preferences>>('/api/settings/preferences/realtime-quote-scope', {
@@ -3310,7 +3359,7 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ watchlist_groups_in_nav: enabled }),
     }),
-  quoteStatus: () =>
+  quoteStatus: (market = 'cn') =>
     request<{
       enabled: boolean
       running: boolean
@@ -3329,7 +3378,10 @@ export const api = {
       final_sync_done?: boolean
       final_sync_failed?: string | null
       last_fetch_ms: number | null
-    }>('/api/intraday/status'),
+      provider?: string
+      market?: string
+      error?: string | null
+    }>(`/api/intraday/status?market=${market}`),
   quoteInterval: () =>
     request<{ interval: number; min_interval: number; max_interval: number }>(
       '/api/settings/preferences/quote-interval',
@@ -3349,10 +3401,10 @@ export const api = {
       '/api/settings/preferences/auction-strategy-window',
       { method: 'PUT', body: JSON.stringify(payload) },
     ),
-  intradayRefresh: () => request<{ status: string }>('/api/intraday/refresh', { method: 'POST' }),
-  subscribeQuotes: (clientId: string, symbols: string[]) =>
+  intradayRefresh: (market = 'cn') => request<{ status: string }>(`/api/intraday/refresh?market=${market}`, { method: 'POST' }),
+  subscribeQuotes: (clientId: string, symbols: string[], market?: string) =>
     request<{ lease_seconds: number }>(`/api/intraday/subscriptions/${encodeURIComponent(clientId)}`, {
-      method: 'PUT', body: JSON.stringify({ symbols }), quiet: true, timeoutMs: 10_000,
+      method: 'PUT', body: JSON.stringify({ symbols, ...(market ? { market } : {}) }), quiet: true, timeoutMs: 10_000,
     }),
   unsubscribeQuotes: (clientId: string) =>
     request<{ status: string }>(`/api/intraday/subscriptions/${encodeURIComponent(clientId)}`, {
@@ -3617,9 +3669,9 @@ export const api = {
       quiet: true,
       body: JSON.stringify({ symbols, date, ...(preferLocal ? { prefer_local: true } : {}), ...(since ? { since } : {}) }),
     }),
-  instrumentSearch: (q: string, limit = 20, assetTypes?: string) =>
+  instrumentSearch: (q: string, limit = 20, assetTypes?: string, market = 'cn') =>
     request<{ results: { symbol: string; name: string; code: string; asset_type?: string }[] }>(
-      `/api/kline/instruments/search?q=${encodeURIComponent(q)}&limit=${limit}${assetTypes ? `&asset_types=${encodeURIComponent(assetTypes)}` : ''}`,
+      `/api/kline/instruments/search?q=${encodeURIComponent(q)}&limit=${limit}${assetTypes ? `&asset_types=${encodeURIComponent(assetTypes)}` : ''}${market === 'cn' ? '' : `&market=${market}`}`,
     ),
 
   /** 批量查股票名称 (传入 symbol 列表, 返回 {symbol: name}) */
@@ -3858,7 +3910,8 @@ export const api = {
   dataVersions: () => request<{ versions: Record<string, string> }>('/api/intraday/data-versions', { quiet: true }),
 
   // timeframe='all' 时不传参数 → 后端不过滤周期, 返回日线+分钟合并列表
-  screenerStrategies: async (assetType?: 'stock' | 'etf' | 'index', timeframe: '1d' | '1m' | 'all' = '1d') => {
+  screenerStrategies: async (assetType?: 'stock' | 'etf' | 'index', timeframe: '1d' | '1m' | 'all' = '1d', market = 'cn') => {
+    if (market !== 'cn') return request<{ presets: StrategyDetail[]; load_errors?: StrategyLoadError[]; legacy_migration?: { seeded_signals?: number; seeded_strategies?: number; archived_files?: string[] } }>(`/api/screener/strategies?market=${market}&asset_type=stock&timeframe=1d`)
     const data = await request<{
       strategies: StrategyDetail[]
       load_errors?: StrategyLoadError[]
@@ -3868,11 +3921,11 @@ export const api = {
     )
     return { presets: data.strategies, load_errors: data.load_errors, legacy_migration: data.legacy_migration }
   },
-  screenerRunPreset: (strategy_id: string, pool?: string[], asOf?: string, extColumns?: string, assetType: 'stock' | 'etf' = 'stock', timeframe: '1d' | '1m' = '1d', ensure = false) =>
+  screenerRunPreset: (strategy_id: string, pool?: string[], asOf?: string, extColumns?: string, assetType: 'stock' | 'etf' = 'stock', timeframe: '1d' | '1m' = '1d', ensure = false, market = 'cn') =>
     request<ScreenerResult>('/api/screener/run_preset', {
       method: 'POST',
       timeoutMs: COMPUTE_REQUEST_TIMEOUT_MS,
-      body: JSON.stringify({ strategy_id, pool, as_of: asOf ?? null, ext_columns: extColumns || null, asset_type: assetType, timeframe, ensure }),
+      body: JSON.stringify({ strategy_id, pool, as_of: asOf ?? null, ext_columns: extColumns || null, asset_type: assetType, timeframe, ensure, market }),
     }),
   screenerRunCustom: (conditions: string[], orderBy?: string, limit = 30, pool?: string[], extColumns?: string, assetType: 'stock' | 'etf' = 'stock') =>
     request<ScreenerResult>('/api/screener/run', {
@@ -3880,44 +3933,47 @@ export const api = {
       timeoutMs: COMPUTE_REQUEST_TIMEOUT_MS,
       body: JSON.stringify({ conditions, order_by: orderBy, limit, pool, ext_columns: extColumns || null, asset_type: assetType }),
     }),
-  screenerRunAll: (asOf?: string, strategyIds?: string[], assetType: 'stock' | 'etf' = 'stock', timeframe: '1d' | '1m' = '1d', ensure = false) =>
+  screenerRunAll: (asOf?: string, strategyIds?: string[], assetType: 'stock' | 'etf' = 'stock', timeframe: '1d' | '1m' = '1d', ensure = false, market = 'cn') =>
     request<ScreenerRunAllSummary>(
-      '/api/screener/run_all', { method: 'POST', timeoutMs: COMPUTE_REQUEST_TIMEOUT_MS, body: JSON.stringify({ as_of: asOf ?? null, strategy_ids: strategyIds ?? null, asset_type: assetType, timeframe, summary_only: true, ensure }) },
+      '/api/screener/run_all', { method: 'POST', timeoutMs: COMPUTE_REQUEST_TIMEOUT_MS, body: JSON.stringify({ as_of: asOf ?? null, strategy_ids: strategyIds ?? null, asset_type: assetType, timeframe, summary_only: true, ensure, market }) },
     ),
-  screenerCachedSummary: (taskId?: string) =>
-    request<ScreenerCachedSummary>('/api/screener/cached-summary' + (taskId ? `?task_id=${encodeURIComponent(taskId)}` : '')),
-  screenerCachedResult: (strategyId: string, extColumns?: string, includeEvents = false) =>
+  screenerCachedSummary: (taskId?: string, market = 'cn') =>
+    request<ScreenerCachedSummary>(`/api/screener/cached-summary?market=${market}${taskId ? `&task_id=${encodeURIComponent(taskId)}` : ''}`),
+  screenerCachedResult: (strategyId: string, extColumns?: string, includeEvents = false, market = 'cn') =>
     request<ScreenerCachedResult>(
-      `/api/screener/cached-result/${encodeURIComponent(strategyId)}${listQuoteParams(extColumns, includeEvents)}`,
+      `/api/screener/cached-result/${encodeURIComponent(strategyId)}${listQuoteParams(extColumns, includeEvents) || '?'}&market=${market}`,
     ),
-  screenerCached: (extColumns?: string, includeEvents = false) =>
+  screenerCached: (extColumns?: string, includeEvents = false, market = 'cn') =>
     request<{ as_of: string | null; results: Record<string, { total: number; as_of: string; rows: any[] }>; today_ever_matched: Record<string, string[]> | null; today_ever_rows: Record<string, Record<string, any>> | null; updated_at: number | null }>(
-      `/api/screener/cached${listQuoteParams(extColumns, includeEvents)}`,
+      `/api/screener/cached${listQuoteParams(extColumns, includeEvents) || '?'}&market=${market}`,
     ),
   marketSnapshot: () =>
     request<{ as_of: string | null; rows: MarketSnapshotRow[] }>('/api/screener/market-snapshot'),
-  overviewMarket: (asOf?: string) => request<OverviewMarket>(`/api/overview/market${asOf ? `?as_of=${asOf}` : ''}`),
+  overviewMarket: (asOf?: string, market = 'cn') => request<OverviewMarket>(`/api/overview/market?market=${market}${asOf ? `&as_of=${asOf}` : ''}`),
 
   // 概念涨幅轮动矩阵: 每列(日期)各自把所有概念按当天涨幅从高到低排序
   rpsRotation: (days: number, kind?: 'concept' | 'industry', level?: number) =>
     request<RpsRotationData>(`/api/rps/rotation?days=${days}${kind ? `&kind=${kind}` : ''}${level ? `&level=${level}` : ''}`),
 
   // 市场环境(Regime)
-  regimeHistory: (start?: string, end?: string, limit?: number) => {
+  regimeHistory: (start?: string, end?: string, limit?: number, market = 'cn') => {
     const params = new URLSearchParams()
     if (start) params.set('start', start)
     if (end) params.set('end', end)
     if (limit) params.set('limit', String(limit))
+    params.set('market', market)
     const qs = params.toString()
     return request<RegimeHistory>(`/api/regime/history${qs ? `?${qs}` : ''}`)
   },
   regimeLatest: () => request<{ row: RegimeRow | null }>('/api/regime/latest'),
-  regimeStates: (days = 60) => request<RegimeStates>(`/api/regime/states?days=${days}`),
-  regimeCoverage: () => request<RegimeCoverage>('/api/regime/coverage'),
-  regimeRecompute: (start?: string, end?: string) => {
+  regimeMarketLatest: (market: string) => request<{ row: RegimeRow | null }>(`/api/regime/latest?market=${market}`),
+  regimeStates: (days = 60, market = 'cn') => request<RegimeStates>(`/api/regime/states?days=${days}&market=${market}`),
+  regimeCoverage: (market = 'cn') => request<RegimeCoverage>(`/api/regime/coverage?market=${market}`),
+  regimeRecompute: (start?: string, end?: string, market = 'cn') => {
     const params = new URLSearchParams()
     if (start) params.set('start', start)
     if (end) params.set('end', end)
+    params.set('market', market)
     const qs = params.toString()
     // 补算需扫 enriched 全市场数据, 大区间耗时超过默认超时, 放宽到 5 分钟
     return request<{ ok: boolean; computed: number; phase_days?: number; mainline_rows?: number }>(`/api/regime/recompute${qs ? `?${qs}` : ''}`, { method: 'POST', timeoutMs: 300_000 })
@@ -3954,11 +4010,12 @@ export const api = {
       body: JSON.stringify({ config }),
     }),
 
-  limitLadder: (asOf?: string, extColumns?: string, direction?: 'up' | 'down') => {
+  limitLadder: (asOf?: string, extColumns?: string, direction?: 'up' | 'down', market = 'cn') => {
     const params = new URLSearchParams()
     if (asOf) params.set('as_of', asOf)
     if (extColumns) params.set('ext_columns', extColumns)
     if (direction === 'down') params.set('direction', 'down')
+    params.set('market', market)
     const qs = params.toString()
     return request<LimitLadderResult>(
       `/api/screener/limit-ladder${qs ? `?${qs}` : ''}`,
@@ -4272,6 +4329,12 @@ export const api = {
   pipelineRun: () => request<{ job_id: string; reused: boolean }>(
     '/api/pipeline/run', { method: 'POST' },
   ),
+  pipelineRunMarket: (market: 'hk' | 'us') => request<{ job_id: string; reused: boolean }>(`/api/pipeline/run-market?market=${market}`, { method: 'POST', timeoutMs: COMPUTE_REQUEST_TIMEOUT_MS }),
+  marketDataStatus: (market: string) => request<{ market: string; instruments: number; trading_days: number; earliest_date: string | null; latest_date: string | null }>(`/api/pipeline/market-status?market=${market}`),
+  indicesMarketList: (market: string) => request<{ results: IndexInstrument[]; count: number }>(`/api/indices/market/list?market=${market}`),
+  indicesMarketQuotes: (market: string) => request<{ rows: IndexQuote[]; count: number }>(`/api/indices/market/quotes?market=${market}`).then(data => ({ ...data, rows: data.rows.map(row => ({ ...row, change_pct: row.change_pct == null ? null : row.change_pct * 100, pct: row.pct == null ? null : row.pct * 100 })) })),
+  indicesMarketDaily: (market: string, symbol: string, days = 180, range?: { start: string; end: string }) => request<{ symbol: string; rows: KlineRow[]; index_info: IndexInstrument | null }>(`/api/indices/market/daily?market=${market}&symbol=${encodeURIComponent(symbol)}&days=${days}${range ? `&start=${range.start}&end=${range.end}` : ''}`).then(data => ({ ...data, index_info: data.index_info ?? undefined, source: 'market' })),
+  indicesMarketSync: (market: string) => request<{ ok: boolean; rows: number }>(`/api/indices/market/sync?market=${market}`, { method: 'POST', timeoutMs: COMPUTE_REQUEST_TIMEOUT_MS }).then(data => ({ status: data.ok ? 'succeeded' : 'failed', index_count: 0, rows_written: data.rows })),
   /** 独立同步除权因子 (全历史 + 受影响个股 enriched 局部重算), 与管道共用任务槽 */
   pipelineAdjFactorRun: () => request<{ job_id: string; reused: boolean }>(
     '/api/pipeline/adj-factor/run', { method: 'POST' },
@@ -4872,8 +4935,9 @@ export const api = {
   },
 
   // ===== 大盘复盘 =====
-  reviewReportsList: () =>
-    request<{ reports: AiReviewReport[] }>('/api/market-recap/reports'),
+  reviewReportsList: (market = 'cn') =>
+    request<{ reports: AiReviewReport[] }>(`/api/market-recap/reports?market=${market}`),
+  marketRecapData: (market: string) => request<{ as_of: string | null; content: string; summary: string }>(`/api/market-recap/market-data?market=${market}`),
 
   /** 龙虎榜三榜 (fuyao 专有; 历史日按服务端缓存, 当日未发布自动回退上一期) */
   dragonTiger: (date?: string) =>
@@ -4888,6 +4952,7 @@ export const api = {
     ),
 
   reviewReportSave: (r: {
+    market?: 'cn' | 'hk' | 'us'
     as_of: string; focus?: string; content: string
     summary?: string; emotion_score?: number | null; emotion_label?: string
     push?: boolean
@@ -4903,7 +4968,7 @@ export const api = {
    * AI 大盘复盘 — 流式调用(NDJSON,与个股/财务分析同协议)。
    * meta 里带 as_of / emotion_score / emotion_label / summary,供前端先渲染信号灯。
    */
-  async *reviewStream(asOf?: string, focus?: string): AsyncGenerator<{
+  async *reviewStream(asOf?: string, focus?: string, market = 'cn', signal?: AbortSignal): AsyncGenerator<{
     type: 'meta' | 'delta' | 'error' | 'done' | 'ping'
     as_of?: string
     emotion_score?: number
@@ -4913,9 +4978,10 @@ export const api = {
     message?: string
   }> {
     const res = await fetch('/api/market-recap/analyze', {
+      signal,
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ as_of: asOf ?? null, focus: focus ?? '' }),
+      body: JSON.stringify({ as_of: asOf ?? null, focus: focus ?? '', market }),
     })
     if (!res.ok) {
       let detail = ''
@@ -5190,21 +5256,21 @@ export const api = {
     }),
 
   // ===== Abnormal Moves (异动监控: 竞价/盘中/偏移) =====
-  abnormalOverview: (minCloseness = 0.5, limit = 200) =>
+  abnormalOverview: (minCloseness = 0.5, limit = 200, market = 'cn') =>
     request<AbnormalOverview>(
-      `/api/abnormal/overview?min_closeness=${minCloseness}&limit=${limit}`,
+      `/api/abnormal/overview?min_closeness=${minCloseness}&limit=${limit}${market === 'cn' ? '' : `&market=${market}`}`,
     ),
 
   /** 盘中异动: enriched 当日信号命中行 (涨停/炸板/翘板/跌停/新高/新低/放量) */
-  abnormalIntraday: (limit = 500) =>
-    request<AbnormalIntradayPayload>(`/api/abnormal/intraday?limit=${limit}`),
+  abnormalIntraday: (limit = 500, market = 'cn') =>
+    request<AbnormalIntradayPayload>(`/api/abnormal/intraday?limit=${limit}${market === 'cn' ? '' : `&market=${market}`}`),
 
   // ===== Monitor Rules (监控规则) =====
-  monitorRulesList: () =>
-    request<{ rules: MonitorRule[] }>('/api/monitor-rules'),
+  monitorRulesList: (market = 'cn') =>
+    request<{ rules: MonitorRule[]; market: string }>(`/api/monitor-rules${market === 'cn' ? '' : `?market=${market}`}`),
 
-  monitorRuleOptions: () =>
-    request<MonitorRuleOptions>('/api/monitor-rules/options'),
+  monitorRuleOptions: (market = 'cn') =>
+    request<MonitorRuleOptions>(`/api/monitor-rules/options${market === 'cn' ? '' : `?market=${market}`}`),
 
   monitorRuleSave: (rule: MonitorRule) =>
     request<{ ok: boolean; rule: MonitorRule }>('/api/monitor-rules', {
@@ -5212,8 +5278,8 @@ export const api = {
       body: JSON.stringify(rule),
     }),
 
-  monitorRuleDelete: (id: string) =>
-    request<{ ok: boolean }>(`/api/monitor-rules/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  monitorRuleDelete: (id: string, market = 'cn') =>
+    request<{ ok: boolean }>(`/api/monitor-rules/${encodeURIComponent(id)}${market === 'cn' ? '' : `?market=${market}`}`, { method: 'DELETE' }),
 
   // ===== Lots (批次登记, 页面名"持仓提醒"; 保存/删除自动同步监控规则) =====
   lotsList: () =>
@@ -5341,19 +5407,20 @@ export const api = {
     request<{ ok: boolean; generated: number }>('/api/monitor-rules/seed', { method: 'POST' }),
 
   // ===== Alerts (触发记录) =====
-  alertsList: (params?: { days?: number; limit?: number; source?: string; type?: string; extColumns?: string }) => {
+  alertsList: (params?: { days?: number; limit?: number; source?: string; type?: string; extColumns?: string; market?: string }) => {
     const qs = new URLSearchParams()
     if (params?.days) qs.set('days', String(params.days))
     if (params?.limit) qs.set('limit', String(params.limit))
     if (params?.source) qs.set('source', params.source)
     if (params?.type) qs.set('type', params.type)
     if (params?.extColumns) qs.set('ext_columns', params.extColumns)
+    if (params?.market && params.market !== 'cn') qs.set('market', params.market)
     const s = qs.toString()
     return request<{ alerts: AlertEvent[]; total: number }>(`/api/alerts${s ? `?${s}` : ''}`)
   },
 
-  alertsClear: () =>
-    request<{ ok: boolean; cleared: number }>('/api/alerts', { method: 'DELETE' }),
+  alertsClear: (market?: string) =>
+    request<{ ok: boolean; cleared: number }>(`/api/alerts${market && market !== 'cn' ? `?market=${market}` : ''}`, { method: 'DELETE' }),
 
   alertDelete: (ts: number) =>
     request<{ ok: boolean }>(`/api/alerts/${ts}`, { method: 'DELETE' }),
@@ -5487,6 +5554,16 @@ export interface PipelineJob {
   finished_at: string | null
   duration_s: number | null
   result: {
+    market?: 'hk' | 'us'
+    universe?: number
+    received_symbols?: number
+    missing_symbols?: number
+    rejected_symbols?: number
+    rejected_rows?: number
+    daily_rows?: number
+    enriched_rows?: number
+    warnings?: string[]
+    validation_issues?: { symbol: string; date: string; reason: string }[]
     integrity_report?: IntegrityReport
     universe_size?: number
     daily_days?: number

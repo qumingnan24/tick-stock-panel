@@ -19,7 +19,7 @@ it.each(['up', 'down'] as const)('keeps names, stock navigation and the requeste
   const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
   client.setQueryData(QK.capabilities, {})
   client.setQueryData(QK.preferences, {})
-  client.setQueryData(QK.monitorRules, { rules: [] })
+  client.setQueryData(QK.monitorRules(), { rules: [] })
   const requestedDate = direction === 'down' ? '2026-11-10' : undefined
   const path = requestedDate ? `/limit-ladder?direction=down&date=${requestedDate}` : '/limit-ladder'
   const status = direction === 'down' ? 'limit_down' : 'limit_up'

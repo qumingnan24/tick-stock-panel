@@ -91,6 +91,8 @@ interface StrategyCardProps {
   monitored?: boolean
   /** 切换策略监控 (点击 RadioTower 图标) */
   onToggleMonitor?: () => void
+  /** 策略监控按钮的提示文案 (如当前市场不支持时) */
+  monitorHint?: string
   /** 周期徽章 (如 '分钟'); 日线策略不传 */
   timeframeBadge?: string
   /** 后台计算中 (渐进式 run_all): 数字未出时显示脉冲占位 */
@@ -102,7 +104,7 @@ interface StrategyCardProps {
 export function StrategyCard({
   name, description, source, active, count, expiredCount,
   loading, cardSize,
-  onRun, disabled, onSettings, monitored, onToggleMonitor, timeframeBadge, computing, awaitRun,
+  onRun, disabled, onSettings, monitored, onToggleMonitor, monitorHint, timeframeBadge, computing, awaitRun,
 }: StrategyCardProps) {
   const cs = CARD_STYLES[cardSize]
   const activeCls = active
@@ -217,7 +219,7 @@ export function StrategyCard({
       )}
       <div className={cardSize === 'mini' ? 'flex shrink-0 items-center gap-0.5' : 'absolute right-1.5 top-1.5 flex items-center gap-0.5'}>
         {onToggleMonitor && <button onClick={event => { event.stopPropagation(); onToggleMonitor() }}
-          className="relative rounded p-0.5 transition-colors hover:bg-elevated" title={monitored ? '取消策略监控' : '开启策略监控'}>
+          className="relative rounded p-0.5 transition-colors hover:bg-elevated" title={monitorHint ?? (monitored ? '取消策略监控' : '开启策略监控')}>
           <RadioTower className={`h-3 w-3 transition-colors ${monitored ? 'text-accent' : 'text-muted hover:text-accent'}`} />
           {monitored && <span className="absolute inset-0 rounded bg-accent/20 animate-ping" />}
         </button>}

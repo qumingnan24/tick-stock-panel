@@ -7,8 +7,9 @@ import { DatePicker } from '@/components/DatePicker'
 import { api, type AlertEvent, type DataStatus } from '@/lib/api'
 import { getFrontendExtensionRoutes } from '@/extensions/registry'
 import { QK } from '@/lib/queryKeys'
+import { useMarket, type Market } from '@/lib/market'
 import { DimensionMembersDialog, type DimensionMembersTarget } from '@/components/DimensionMembersDialog'
-import { useDataStatus, useCapabilities, useSettings, usePreferences } from '@/lib/useSharedQueries'
+import { useDataStatus, useCapabilities, useCapabilityMatrix, useSettings, usePreferences } from '@/lib/useSharedQueries'
 import { StockPreviewDialog } from '@/components/StockPreviewDialog'
 import type { NavItem } from '@/lib/listNav'
 import { SettingsModal } from '@/components/data/SettingsModal'
@@ -35,9 +36,12 @@ export function resolveHasNoData(ds?: DataStatus): boolean {
 }
 
 export function Dashboard() {
+  const { market, label: marketName } = useMarket()
   const qc = useQueryClient()
   const extensionPaths = useMemo(() => new Set<string>(getFrontendExtensionRoutes().map(route => route.path)), [])
-  const [selectedDate, setSelectedDate] = useState<string | undefined>()
+  const [dateSelection, setDateSelection] = useState<{ market: Market; date: string }>()
+  const selectedDate = dateSelection?.market === market ? dateSelection.date : undefined
+  const setSelectedDate = (date: string) => setDateSelection({ market, date })
   const [manualFetching, setManualFetching] = useState(false)
   const [previewStock, setPreviewStock] = useState<{
     symbol: string
@@ -77,12 +81,33 @@ export function Dashboard() {
     refetchInterval: (q: any) => (isDataStatusPending(q.state.data) ? 5_000 : false),
   })
   const overview = useQuery({
-    queryKey: QK.overviewMarket(selectedDate),
-    queryFn: () => api.overviewMarket(selectedDate),
+    queryKey: QK.overviewMarket(selectedDate, market),
+    queryFn: () => api.overviewMarket(selectedDate, market),
     staleTime: 5_000,
-    placeholderData: (prev) => prev,
   })
-  const data = overview.data
+  const foreignIndices = useQuery({
+    queryKey: QK.marketIndicesQuotes(market),
+    queryFn: () => api.indicesMarketQuotes(market),
+    enabled: market !== 'cn' && !selectedDate,
+    staleTime: 5_000,
+  })
+  const foreignCoverageInsufficient = market !== 'cn' && overview.data?.coverage?.status !== 'complete'
+  const sampleEmotionAllowed = market !== 'cn' && !!overview.data?.coverage
+    && overview.data.emotion.scope === 'sample'
+    && (overview.data.emotion.sample_size ?? 0) >= 2
+    && typeof overview.data.emotion.sample_score === 'number'
+    && Number.isFinite(overview.data.emotion.sample_score)
+    && overview.data.radar.length === 4
+    && overview.data.radar.every(axis => Number.isFinite(axis.value))
+  const data = overview.data ? {
+    ...overview.data,
+    market,
+    ...(market !== 'cn' && !selectedDate ? { indices: foreignIndices.data?.rows ?? [] } : {}),
+    ...(foreignCoverageInsufficient && !sampleEmotionAllowed ? {
+      emotion: { ...overview.data.emotion, score: null, label: overview.data.emotion.scope === 'unavailable' ? '评分不可用' : '覆盖不足' },
+      radar: [],
+    } : {}),
+  } : undefined
   const caps = useCapabilities()
   const settings = useSettings()
   const hasDepth = !!caps.data?.capabilities?.['depth5.batch']
@@ -91,12 +116,13 @@ export function Dashboard() {
   // 空态引导文案按当前数据源分流: TickFlow 源提"免费服务器", 其他源提"当前数据源",
   // 弱化与默认 TickFlow 的隐式绑定 (None 档/免费 Key 等 TickFlow 概念仅在其被选中时出现)
   const prefs = usePreferences()
+  const capabilityMatrix = useCapabilityMatrix(market)
   const dataSourceList = useQuery({
     queryKey: QK.dataSources,
     queryFn: api.dataSources,
     staleTime: 60_000,
   })
-  const activeProvider = prefs.data?.daily_data_provider || 'tickflow'
+  const activeProvider = (market === 'cn' ? prefs.data?.daily_data_provider : capabilityMatrix.data?.capabilities.find(route => route.id === 'daily')?.effective) || 'tickflow'
   const isTickflowProvider = activeProvider === 'tickflow'
   const providerLabel = [
     ...(dataSourceList.data?.builtin ?? []),
@@ -108,10 +134,11 @@ export function Dashboard() {
   // 注: 后端 status 的 rows 为性能刻意返回 0, 用 trading_days 判断是否有数据;
   // 统计暂不可用时不算无数据 (见 resolveHasNoData)
   const ds = dataStatus.data
-  const hasNoData = resolveHasNoData(ds)
+  const hasNoData = market === 'cn' ? resolveHasNoData(ds) : overview.isSuccess && !overview.data?.as_of
 
   // ===== 盘后管道触发(看板内一键获取数据) =====
-  const [fetchJobId, setFetchJobId] = useState<string | null>(null)
+  const [fetchJob, setFetchJob] = useState<{ id: string; market: Market } | null>(null)
+  const fetchJobId = fetchJob?.market === market ? fetchJob.id : null
   const fetchStatus = useQuery({
     queryKey: QK.pipelineJob(fetchJobId ?? ''),
     queryFn: () => api.pipelineJob(fetchJobId!),
@@ -122,8 +149,8 @@ export function Dashboard() {
     },
   })
   const startFetch = useMutation({
-    mutationFn: api.pipelineRun,
-    onSuccess: ({ job_id }) => setFetchJobId(job_id),
+    mutationFn: (requestMarket: Market) => requestMarket === 'cn' ? api.pipelineRun() : api.pipelineRunMarket(requestMarket),
+    onSuccess: ({ job_id }, requestMarket) => setFetchJob({ id: job_id, market: requestMarket }),
   })
   const isFetching = startFetch.isPending
     || fetchStatus.data?.status === 'running'
@@ -134,6 +161,13 @@ export function Dashboard() {
   // 首次使用且无数据 → 自动弹一次引导弹窗(同会话只弹一次)
   // 「开始获取」前若无除权因子能力, 先弹前置确认 (adjGate.guard)
   const adjGate = useAdjFactorSyncGate()
+  useEffect(() => {
+    setDateSelection(undefined)
+    setPreviewStock(null)
+    setDimensionTarget(null)
+    setShowWelcomeModal(false)
+    setDashEditing(false)
+  }, [market])
   useEffect(() => {
     if (!hasNoData) return
     if (settings.data?.onboarding_completed === false) return  // 还在引导流程中,不重复弹
@@ -146,23 +180,26 @@ export function Dashboard() {
   useEffect(() => {
     if (fetchSucceeded) {
       qc.invalidateQueries({ queryKey: QK.dataStatus })
-      qc.invalidateQueries({ queryKey: QK.overviewMarket(undefined) })
+      qc.invalidateQueries({ queryKey: QK.overviewMarket(undefined, market) })
+      qc.invalidateQueries({ queryKey: QK.overviewMarket(selectedDate, market) })
+      qc.invalidateQueries({ queryKey: QK.marketDataStatus(market) })
     }
-  }, [fetchSucceeded, qc])
+  }, [fetchSucceeded, qc, market, selectedDate])
 
   // 组件重新挂载时(从其他页面切回)恢复正在运行的同步任务进度。
   // 原因: fetchJobId 是组件内状态, 切走页面时组件卸载、状态丢失, 切回后进度卡片消失。
   // 修复: 挂载时若无本地数据且未跟踪任何 job, 查一次后端是否有 active job, 有则接管。
   const resumeTriedRef = useRef(false)
   useEffect(() => {
+    if (market !== 'cn') return
     if (resumeTriedRef.current) return
     if (!hasNoData) return
     if (fetchJobId) return
     resumeTriedRef.current = true
     api.pipelineJobs(1).then(({ active_id }) => {
-      if (active_id) setFetchJobId(active_id)
+      if (active_id) setFetchJob({ id: active_id, market: 'cn' })
     }).catch(() => { /* 查询失败不阻塞, 用户仍可手动点击获取 */ })
-  }, [hasNoData, fetchJobId])
+  }, [hasNoData, fetchJobId, market])
 
   // 手动刷新: 先重建后端 Polars 缓存(解决跨天残留), 再重新拉看板数据
   const handleRefresh = () => {
@@ -195,8 +232,8 @@ export function Dashboard() {
     )
   }
 
-  const score = data.emotion?.score ?? 50
-  const latestDate = dataStatus.data?.enriched?.latest_date ?? null
+  const score = sampleEmotionAllowed ? data.emotion.sample_score ?? null : data.emotion?.score ?? (market === 'cn' ? 50 : null)
+  const latestDate = market === 'cn' ? dataStatus.data?.enriched?.latest_date ?? null : data.coverage?.latest_date ?? null
   const currentDate = selectedDate ?? data.as_of ?? ''
   const quoteRunning = (!selectedDate || selectedDate === latestDate) && data.quote_status?.running
   // 实时模式: none / watchlist / full_market。
@@ -230,9 +267,11 @@ export function Dashboard() {
           fetchFailed={fetchFailed}
           stage={fetchStatus.data?.stage}
           fetchPct={fetchStatus.data?.progress}
-          onStart={() => startFetch.mutate()}
+          onStart={() => startFetch.mutate(market)}
           isTickflowProvider={isTickflowProvider}
           providerLabel={providerLabel}
+          market={market}
+          marketName={marketName}
         />
       )}
       {/* 首次使用自动弹窗(同会话仅一次) */}
@@ -241,12 +280,16 @@ export function Dashboard() {
           <WelcomeFetchModal
             isTickflowProvider={isTickflowProvider}
             providerLabel={providerLabel}
+            market={market}
+            marketName={marketName}
             onClose={() => setShowWelcomeModal(false)}
             onStart={() => {
-              adjGate.guard(() => {
-                startFetch.mutate()
+              const run = () => {
+                startFetch.mutate(market)
                 setShowWelcomeModal(false)
-              })
+              }
+              if (market === 'cn') adjGate.guard(run)
+              else run()
             }}
           />
         )}
@@ -266,7 +309,7 @@ export function Dashboard() {
               background: `${scoreColor(score)}14`,
             }}
           >
-            {data.emotion.label} · {score}
+            {data.emotion.label} · {score ?? '—'}
           </span>
         </div>
         <div className="flex items-center gap-3 text-[11px] text-muted">
@@ -274,7 +317,7 @@ export function Dashboard() {
             <DatePicker
               value={currentDate}
               onChange={setSelectedDate}
-              min={dataStatus.data?.enriched?.earliest_date ?? undefined}
+              min={market === 'cn' ? dataStatus.data?.enriched?.earliest_date ?? undefined : undefined}
               max={latestDate ?? undefined}
               className="w-32"
             />
@@ -300,7 +343,7 @@ export function Dashboard() {
             </button>
           ) : (
             <>
-              <AddWidgetPanel placedTypes={placedTypes} onAdd={addDashWidget} />
+              <AddWidgetPanel placedTypes={placedTypes} onAdd={addDashWidget} market={market} />
               <button
                 onClick={resetDashLayout}
                 className="inline-flex items-center gap-1 rounded-btn border border-border bg-elevated px-2 py-1 text-[11px] text-secondary transition-colors hover:text-foreground"
@@ -317,6 +360,20 @@ export function Dashboard() {
           )}
         </div>
       </div>
+
+      {market !== 'cn' && (
+        <div role="status" className="mb-1.5 rounded-card border border-amber-500/30 bg-amber-500/8 px-3 py-2 text-xs text-secondary">
+          {data.coverage?.status === 'partial' && data.coverage.expected != null
+            ? `本地日K仅覆盖${data.coverage.covered}/${data.coverage.expected}只（按已知证券目录），不能代表整个${marketName}市场。`
+            : data.coverage?.status === 'complete'
+              ? `当前为${marketName}本地日线样本，覆盖已知证券目录${data.coverage.covered}只，不是全市场实时快照。`
+              : sampleEmotionAllowed ? `当前${marketName}日线目录覆盖范围未知，显示样本情绪，不代表全市场。`
+                : `当前${marketName}日线覆盖范围未知，暂不计算市场情绪；旧后端请重启后重载。`}
+          {sampleEmotionAllowed && ` 雷达显示${data.emotion.sample_size}只有效日K的样本情绪，不代表全市场。`}
+          {foreignCoverageInsufficient && ' 指标仅反映已取得的样本，缺失金额及换手显示为—。'}
+          <Link to="/data" className="ml-2 text-accent">前往数据页检查同步与来源覆盖</Link>
+        </div>
+      )}
 
       {/* 自选实时模式提示: 大盘看板为盘后数据, 仅自选实时。避免用户误读为全市场实时。 */}
       {quoteMode === 'watchlist' && (
@@ -361,7 +418,7 @@ export function Dashboard() {
 // ===== 无数据常驻引导卡片: 一键触发盘后管道获取行情数据(无 Key 也可) =====
 function FetchDataCard({
   isFetching, isStarting, fetchFailed, stage, fetchPct, onStart,
-  isTickflowProvider, providerLabel,
+  isTickflowProvider, providerLabel, market, marketName,
 }: {
   isFetching: boolean
   isStarting: boolean
@@ -371,6 +428,8 @@ function FetchDataCard({
   onStart: () => void
   isTickflowProvider: boolean
   providerLabel: string
+  market: Market
+  marketName: string
 }) {
   const stageText = stage ? (STAGE_LABELS[stage] ?? stage) : '正在同步行情数据…'
   return (
@@ -382,17 +441,20 @@ function FetchDataCard({
         <div className="min-w-0 flex-1">
           <div className="text-sm font-medium text-foreground">当前暂无数据</div>
           <p className="mt-1 text-xs text-secondary leading-relaxed">
-            首次使用需获取行情数据后才能查看看板。{isTickflowProvider
+            首次使用需获取行情数据后才能查看看板。{market !== 'cn'
+              ? `将从当前数据源「${providerLabel}」拉取${marketName}日K；实际覆盖以来源返回为准，不保证全市场完整。`
+              : isTickflowProvider
               ? '可通过 TickFlow 免费服务器拉取近 1 年全 A 股日K'
-              : `将从当前数据源「${providerLabel}」拉取近 1 年全 A 股日K`}(约 5500 只),预计 1-3 分钟,期间可继续浏览其他页面。
+              : `将从当前数据源「${providerLabel}」拉取近 1 年全 A 股日K`}
+            {market === 'cn' && '(约 5500 只),预计 1-3 分钟。'}期间可继续浏览其他页面。
           </p>
           <p className="mt-1 text-[11px] text-warning/80 leading-relaxed">
             ⓘ 获取数据后即可进行策略定制、回测验证、策略扫描等本地分析功能。
           </p>
-          <p className="mt-1 text-[11px] text-muted leading-relaxed">
+          {market === 'cn' && <p className="mt-1 text-[11px] text-muted leading-relaxed">
             💡 配置 fuyao(同花顺 REST) Key 可解锁财务四表 / 龙虎榜 / 盘前风向标 / 竞价异动:
             <Link to="/settings?tab=data-sources" className="text-accent hover:text-accent/80 transition-colors">前往设置 →</Link>
-          </p>
+          </p>}
 
           {isFetching ? (
             <div className="mt-3">
@@ -449,10 +511,12 @@ function FetchDataCard({
 
 // ===== 首次使用自动弹窗: 询问用户后触发盘后管道 =====
 function WelcomeFetchModal({
-  onClose, onStart, isTickflowProvider, providerLabel,
+  onClose, onStart, isTickflowProvider, providerLabel, market, marketName,
 }: {
   isTickflowProvider: boolean
   providerLabel: string
+  market: Market
+  marketName: string
   onClose: () => void
   onStart: () => void
 }) {
@@ -469,16 +533,24 @@ function WelcomeFetchModal({
         </motion.div>
         <h3 className="mt-4 text-[16px] leading-6 font-semibold text-foreground">首次使用,需先获取行情数据</h3>
         <p className="mt-2 text-xs text-secondary leading-relaxed">
-          {isTickflowProvider
+          {market !== 'cn'
+            ? `将从当前数据源「${providerLabel}」拉取${marketName}日K，实际覆盖以来源返回为准。`
+            : isTickflowProvider
             ? '可通过 TickFlow 免费服务器拉取近 1 年全 A 股日K'
-            : `将从当前数据源「${providerLabel}」拉取近 1 年全 A 股日K`}(约 5500 只),预计 1-3 分钟。
+            : `将从当前数据源「${providerLabel}」拉取近 1 年全 A 股日K`}
+          {market === 'cn' && '(约 5500 只),预计 1-3 分钟。'}
           同步期间可继续浏览其他页面,完成后看板自动刷新。
         </p>
         <div className="mx-auto mt-4 max-w-md rounded-btn bg-elevated/60 px-4 py-3 text-left">
           <div className="text-[11px] font-medium text-secondary">获取完成后的推荐步骤</div>
           <ol className="mt-1.5 space-y-1 text-[11px] text-muted leading-relaxed">
-            <li>1. <span className="text-secondary">配置 fuyao(同花顺 REST) Key</span> — 解锁财务四表 / 龙虎榜 / 盘前风向标 / 竞价异动</li>
-            <li>2. <span className="text-secondary">分钟数据落盘(可选)</span> — 分钟策略回测与板块分时走势需要</li>
+            {market === 'cn' ? <>
+              <li>1. <span className="text-secondary">配置 fuyao(同花顺 REST) Key</span> — 解锁财务四表 / 龙虎榜 / 盘前风向标 / 竞价异动</li>
+              <li>2. <span className="text-secondary">分钟数据落盘(可选)</span> — 分钟策略回测与板块分时走势需要</li>
+            </> : <>
+              <li>1. 核对数据源是否支持{marketName}及实际行情覆盖</li>
+              <li>2. 配置支持当前市场的实时来源，按标的查看行情</li>
+            </>}
             <li>3. <span className="text-secondary">开始研究</span> — 自选加标的 → 策略扫描 → 回测验证</li>
           </ol>
           <Link

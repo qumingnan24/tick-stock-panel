@@ -11,6 +11,7 @@ env/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+backend/.test-full1/
 .coverage
 htmlcov/
 dist/

@@ -50,7 +50,7 @@ export const INVALIDATE_KEYS: readonly (readonly unknown[])[] = [
   QK.preferences,
   QK.chartIndicatorLibrary,
   QK.settings,
-  QK.monitorRules,
+  ['monitor-rules'],
   QK.customSignals,
   QK.customSignalsOptions,
   QK.watchlist,

@@ -208,7 +208,8 @@ def sync_daily_batch(symbols: list[str],
                      start_time: datetime | None = None,
                      end_time: datetime | None = None,
                      on_chunk_done: Callable[[int, int], None] | None = None,
-                     failed_out: list[str] | None = None) -> pl.DataFrame:
+                     failed_out: list[str] | None = None,
+                     adjust: str = "none") -> pl.DataFrame:
     """批量拉取多股日 K。
 
     优先使用 start_time / end_time 区间 + count=10000,确保覆盖完整时间段。
@@ -227,7 +228,7 @@ def sync_daily_batch(symbols: list[str],
         try:
             if start_time and end_time:
                 raw = _sdk_call_with_deadline(lambda: tf.klines.batch(
-                    chunk, period="1d", adjust="none",
+                    chunk, period="1d", adjust=adjust,
                     start_time=_datetime_to_ms(start_time),
                     end_time=_datetime_to_ms(end_time),
                     count=10000,
@@ -235,7 +236,7 @@ def sync_daily_batch(symbols: list[str],
                 ))
             else:
                 raw = _sdk_call_with_deadline(lambda: tf.klines.batch(
-                    chunk, period="1d", count=count or 250, adjust="none",
+                    chunk, period="1d", count=count or 250, adjust=adjust,
                     as_dataframe=False, show_progress=False))
         except SDKCallTimeoutError as e:
             logger.warning("batch fetch timed out for %d symbols (chunk %d/%d): %s",
@@ -306,11 +307,18 @@ def _selected_custom_daily_provider(name: str, asset_type: str = "stock"):
 def iter_daily_frames(
     symbols: list[str], capset: CapabilitySet, *,
     start_time: datetime, end_time: datetime, asset_type: str = "stock", on_chunk_done=None,
+    market: str = "cn", provider_name: str | None = None,
 ):
     """只取标准日K帧, 不写正式数据、不计算指标; 调用方决定校验和发布边界。"""
     if asset_type not in {"stock", "etf", "index"}:
         raise ValueError("不支持的日K资产类型")
-    provider_name = preferences.get_daily_data_provider()
+    from app.data_providers.capabilities import require_provider_market
+
+    provider_name = provider_name or preferences.get_market_data_provider("daily", market)
+    try:
+        require_provider_market(provider_name, "daily", market)
+    except ValueError as exc:
+        raise DailySourceUnavailableError(str(exc)) from exc
     logger.info("日K修补取数: provider=%s asset=%s symbols=%d start=%s end=%s",
                 provider_name, asset_type, len(symbols), start_time.isoformat(), end_time.isoformat())
     provider = _selected_custom_daily_provider(provider_name, asset_type) if provider_name != "tickflow" else None
@@ -529,8 +537,6 @@ def sync_daily_by_quotes(repo: KlineRepository) -> int:
     一个请求覆盖 ~5500 只股票,比 batch K-line 快几个数量级。
     返回写入的行数。
     """
-    from datetime import date as _date
-
     from app.tickflow.client import get_client
 
     tf = get_client()
@@ -546,7 +552,6 @@ def sync_daily_by_quotes(repo: KlineRepository) -> int:
 
     records = []
     for q in resp:
-        ext = q.get("ext") or {}
         records.append({
             "symbol": q.get("symbol"),
             "open": q.get("open"),

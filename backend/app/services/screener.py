@@ -88,11 +88,12 @@ class ScreenerResult:
 
 
 class ScreenerService:
-    def __init__(self, repo: KlineRepository, asset_type: str = "stock") -> None:
+    def __init__(self, repo: KlineRepository, asset_type: str = "stock", market: str = "cn") -> None:
         self.repo = repo
         self.asset_type = asset_type
+        self.market = market
         from app.repository import enriched_dirname
-        self._enriched_dirname = enriched_dirname(asset_type)
+        self._enriched_dirname = enriched_dirname(asset_type, market)
 
     @staticmethod
     def clear_history_cache(asset_type: str | None = None) -> None:
@@ -108,6 +109,8 @@ class ScreenerService:
                     _history_cache.pop(key, None)
 
     def _assert_integrity(self, end: date, *, enriched_only=False) -> None:
+        if self.market != "cn":
+            return
         from app.services.daily_health import assert_usable
 
         root = getattr(getattr(self.repo, "store", None), "data_dir", None)
@@ -120,6 +123,11 @@ class ScreenerService:
         enriched parquet 仅存 14 列。读取后需要即时计算 ma/ema/macd/kdj/rsi/boll/momentum/signal 等列。
         对于最新日, 优先使用内存缓存 (已包含完整指标)。
         """
+        if self.market in ("hk", "us"):
+            latest, latest_date = self.repo.get_enriched_latest_market(self.market)
+            if latest_date == target_date:
+                return latest
+            return self.repo.get_enriched_range_market(self.market, target_date, target_date)
         self._assert_integrity(target_date, enriched_only=True)
         # 优先使用 repo 最新日缓存
         cache, cache_date = self.repo.get_enriched_latest_asset(self.asset_type)
@@ -283,6 +291,14 @@ class ScreenerService:
         self._assert_integrity(target_date, enriched_only=True)
         # 优先级 1: repo 级预计算缓存 (启动时 _refresh_enriched 已计算完整历史; 仅 stock)
         t0 = time.perf_counter()
+        if self.market in ("hk", "us"):
+            frame = self.repo.get_enriched_range_market(
+                self.market, target_date - timedelta(days=max(365, lookback_days * 3)), target_date,
+            )
+            if not frame.is_empty():
+                dates = frame["date"].unique().sort()
+                frame = frame.filter(pl.col("date").is_in(dates.tail(lookback_days + 1)))
+            return frame
         if self.asset_type == "stock":
             cached = self.repo.get_enriched_history(target_date, lookback_days)
             if cached is not None and not cached.is_empty():
@@ -546,6 +562,8 @@ class ScreenerService:
         return df
 
     def latest_date(self) -> date | None:
+        if self.market in ("hk", "us"):
+            return self.repo.latest_enriched_date_market(self.market)
         if self.asset_type != "stock":
             _, d = self.repo.get_enriched_latest_asset(self.asset_type)
             return d

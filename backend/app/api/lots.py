@@ -47,8 +47,15 @@ class LotModel(BaseModel):
     buy_date: str | None = None
     target_pct: float = 0
     stop_pct: float = 0
+    target_mode: str = "pct"   # 止盈输入口径: pct(百分比) / price(价格, 前端按成本价换算成百分比)
+    stop_mode: str = "pct"     # 止损输入口径: pct(百分比) / price(止跌价)
     remind_date: str | None = None
     lead_days: int = 1
+    fee_mode: str = "fixed"   # 目前仅支持 fixed; variable 预留, 校验拒绝
+    buy_fee: float = 0        # 固定买入手续费 (每笔买入)
+    sell_fee: float = 0       # 固定卖出手续费 (每笔卖出)
+    sell_count: int = 0       # 已卖出笔数 (每笔各收一次固定手续费)
+    fee_records: list[dict] = []  # 交易手续费记录 (kind=buy|sell, amount, date, note)
 
 
 def _reload_engine(request: Request) -> None:

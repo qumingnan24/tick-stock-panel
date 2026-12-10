@@ -7,14 +7,13 @@ import threading
 import time
 from concurrent.futures import Future
 from datetime import date
-from typing import Any
+from typing import Any, Literal
 
 import polars as pl
 from fastapi import APIRouter, Request
 
 from app.services.ext_data import ExtConfig, ExtConfigStore
 from app.services.index_const import CORE_INDEX_NAMES, CORE_INDEX_SYMBOLS
-from app.services.screener import ScreenerService
 
 router = APIRouter(prefix="/api/overview", tags=["overview"])
 
@@ -364,11 +363,14 @@ def _build_overview(request: Request, as_of: date | None = None) -> dict:
 
 
 @router.get("/market")
-def market_overview(request: Request, as_of: date | None = None):
+def market_overview(request: Request, as_of: date | None = None, market: Literal["cn", "hk", "us"] = "cn"):
     """总览页单次请求聚合数据，避免前端拉全市场明细后再计算。"""
     global _cache, _cache_key, _cache_ts
     now = time.monotonic()
-    cache_key = as_of.isoformat() if as_of else "latest"
+    from app.markets import get_market
+
+    get_market(market)
+    cache_key = f"{market}:{as_of.isoformat() if as_of else 'latest'}"
     # 读缓存持锁, 避免与 invalidate 的 clear 竞态读到撕裂状态
     with _cache_lock:
         if _cache is not None and _cache_key == cache_key and (now - _cache_ts) < _CACHE_TTL:
@@ -384,7 +386,12 @@ def market_overview(request: Request, as_of: date | None = None):
         return flight.result()
     # Both computation and follower waits stay outside the cache lock.
     try:
-        data = _build_overview(request, as_of)
+        if market == "cn":
+            data = _build_overview(request, as_of)
+        else:
+            from app.services.market_overview_builder import build_market_overview_market
+
+            data = build_market_overview_market(request.app.state.repo, market, as_of)
     except BaseException as exc:
         with _cache_lock:
             _inflight.pop(flight_key, None)

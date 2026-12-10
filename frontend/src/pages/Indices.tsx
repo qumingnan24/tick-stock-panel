@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Activity, Loader2, Lock, RefreshCw } from 'lucide-react'
 import { api, type IndexInstrument, type KlineRow, type MinuteKlineRow } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
+import { useMarket } from '@/lib/market'
 import { useCapabilities } from '@/lib/useSharedQueries'
 import type { OHLC } from '@/lib/chart-types'
 import { PageHeader } from '@/components/PageHeader'
@@ -64,6 +65,7 @@ const PINNED_INDEXES = [
 ]
 
 export function Indices() {
+  const { market } = useMarket()
   const qc = useQueryClient()
   const [searchParams, setSearchParams] = useSearchParams()
   const symbolParam = searchParams.get('symbol') ?? ''
@@ -74,14 +76,19 @@ export function Indices() {
 
   // 分时数据依赖分钟K批量数据 (kline.minute.batch)
   const caps = useCapabilities()
-  const hasMinuteCap = !!caps.data?.capabilities?.['kline.minute.batch']
+  const hasMinuteCap = market === 'cn' && !!caps.data?.capabilities?.['kline.minute.batch']
+  const marketList = useQuery({
+    queryKey: QK.marketIndicesList(market),
+    queryFn: () => api.indicesMarketList(market),
+    enabled: market !== 'cn',
+  })
 
   // 指数标的固定核心四只 (产品契约, 不再提供全指数搜索/浏览)
-  const topRows: IndexInstrument[] = PINNED_INDEXES.map(p => ({
+  const topRows: IndexInstrument[] = (market === 'cn' ? PINNED_INDEXES : marketList.data?.results ?? []).map(p => ({
     symbol: p.symbol, name: p.name, asset_type: 'index' as const,
   }))
 
-  const selectedSymbol = selected || topRows[0]?.symbol || ''
+  const selectedSymbol = topRows.some(row => row.symbol === selected) ? selected : topRows[0]?.symbol || ''
 
   useEffect(() => {
     if (symbolParam && symbolParam !== selected) setSelected(symbolParam)
@@ -93,16 +100,14 @@ export function Indices() {
   }
 
   const quotes = useQuery({
-    queryKey: QK.indexQuotes,
-    queryFn: () => api.indexQuotes(),
-    placeholderData: (prev) => prev,
+    queryKey: market === 'cn' ? QK.indexQuotes : QK.marketIndicesQuotes(market),
+    queryFn: () => market === 'cn' ? api.indexQuotes() : api.indicesMarketQuotes(market),
   })
 
   const daily = useQuery({
-    queryKey: QK.indexDaily(selectedSymbol, range.start, range.end),
-    queryFn: () => api.indexDaily(selectedSymbol, 180, range),
+    queryKey: market === 'cn' ? QK.indexDaily(selectedSymbol, range.start, range.end) : QK.marketIndicesDaily(market, selectedSymbol, range.start, range.end),
+    queryFn: () => market === 'cn' ? api.indexDaily(selectedSymbol, 180, range) : api.indicesMarketDaily(market, selectedSymbol, 180, range),
     enabled: !!selectedSymbol,
-    placeholderData: (prev) => prev,
   })
 
   const minute = useQuery({
@@ -112,7 +117,7 @@ export function Indices() {
   })
 
   const syncDaily = useMutation({
-    mutationFn: () => api.syncIndexDaily(365),
+    mutationFn: () => market === 'cn' ? api.syncIndexDaily(365) : api.indicesMarketSync(market),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: QK.indexQuotes })
       qc.invalidateQueries({ queryKey: ['index-daily'] })

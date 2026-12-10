@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request
 from pydantic import BaseModel, Field
@@ -22,6 +23,7 @@ router = APIRouter(prefix="/api/intraday", tags=["quotes"])
 
 class QuoteSubscription(BaseModel):
     symbols: list[str] = Field(default_factory=list, max_length=64)
+    market: Literal["cn", "hk", "us"] | None = None
 
 
 @router.put("/subscriptions/{client_id}")
@@ -37,7 +39,10 @@ def subscribe_quotes(
     if qs is None:
         raise HTTPException(503, "行情服务暂不可用，请稍后重试")
     try:
-        qs.subscribe_quotes(client_id, body.symbols)
+        if body.market is None:
+            qs.subscribe_quotes(client_id, body.symbols)
+        else:
+            qs.subscribe_quotes(client_id, body.symbols, body.market)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"lease_seconds": LEASE_SECONDS}
@@ -120,11 +125,11 @@ def _fallback_index_quotes_from_daily(request: Request, symbols: list[str] | Non
 
 
 @router.get("/status")
-def status(request: Request):
+def status(request: Request, market: Literal["cn", "hk", "us"] = "cn"):
     """行情状态 (来自全局 QuoteService)。"""
     qs = _get_quote_service(request)
     if qs:
-        return qs.status()
+        return qs.status() if market == "cn" else qs.status(market)
     return {"enabled": False, "running": False, "symbol_count": 0, "index_symbol_count": 0,
             "quote_age_ms": None, "is_trading_hours": False, "last_fetch_ms": None}
 
@@ -244,9 +249,9 @@ def data_versions(request: Request):
 
 
 @router.post("/refresh")
-def refresh_quotes(request: Request):
+def refresh_quotes(request: Request, market: Literal["cn", "hk", "us"] = "cn"):
     """手动刷新一次行情数据。"""
     qs = _get_quote_service(request)
     if qs:
-        return qs.refresh()
+        return qs.refresh() if market == "cn" else qs.refresh(market)
     return {"error": "QuoteService not available"}

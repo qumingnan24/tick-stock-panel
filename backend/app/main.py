@@ -29,6 +29,7 @@ from app.api import (
     guardian,
     import_center,
     indices,
+    indices_market,
     intraday,
     kline,
     lab,
@@ -731,6 +732,7 @@ app.include_router(guardian.router)
 app.include_router(lab.router)
 app.include_router(intraday.router)
 app.include_router(indices.router)
+app.include_router(indices_market.router)
 app.include_router(overview.router)
 app.include_router(pages_admin.router)
 app.include_router(paper.router)
@@ -770,9 +772,6 @@ app.state.extension_load_errors = extension_load_errors
 # 能力门控异常 → 403(而非默认 500)
 # 业务代码用 capset.require(Cap.X) 断言能力,缺失时抛 CapabilityDenied;
 # 若不注册 handler 会冒泡成 500 Internal Server Error,对前端不友好且语义错误。
-from fastapi import Request
-from fastapi.responses import JSONResponse
-
 from app.data_providers.capability_set import CapabilityDenied
 
 

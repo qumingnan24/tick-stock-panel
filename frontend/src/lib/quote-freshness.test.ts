@@ -23,6 +23,12 @@ describe('quote freshness', () => {
     const monday = Date.parse('2026-11-09T10:00:00+08:00')
     expect(advanceQuoteFreshness(live, monday - live.checked_at).state).toBe('stale')
   })
+  it('does not apply A股 session windows to foreign markets', () => {
+    const info = { ...live, data_date: '2026-11-06' }
+    expect(advanceQuoteFreshness(info, 3 * 86400_000, 'us').state).toBe('live')
+    expect(advanceQuoteFreshness(info, 3 * 86400_000, 'hk').state).toBe('live')
+    expect(advanceQuoteFreshness(info, 3 * 86400_000, 'cn').state).toBe('stale')
+  })
   it('includes each symbol date rather than a global category date', () => {
     expect(quoteFreshnessLabel({ ...live, state: 'stale', data_date: '2026-11-05' })).toBe('数据过期 · 11-05')
     expect(quoteFreshnessLabel(live)).toBe('更新 10:00:00')

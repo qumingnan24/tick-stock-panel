@@ -29,6 +29,8 @@ import { PageHeader } from '@/components/PageHeader'
 import { Modal } from '@/components/Modal'
 import { StrategyExecutionPanel } from './StrategyExecutionPanel'
 import { executionApi, executionListKey } from './executionClient'
+import { useMarket } from '@/lib/market'
+import { MarketNotSupportedHint } from '@/components/MarketNotSupported'
 
 const ORDER_TYPE_LABEL: Record<string, string> = {
   market: '即时',
@@ -210,7 +212,7 @@ function SetupCard({ accId, onDone, onCancel }: { accId: string; onDone: (create
     queryFn: () => api.screenerStrategies(undefined, 'all'),
     staleTime: 60_000,
   })
-  const rulesQ = useQuery({ queryKey: QK.monitorRules, queryFn: api.monitorRulesList, staleTime: 30_000 })
+  const rulesQ = useQuery({ queryKey: QK.monitorRules(), queryFn: () => api.monitorRulesList(), staleTime: 30_000 })
 
   const m = useMutation({
     mutationFn: async () => {
@@ -1279,8 +1281,8 @@ function AutoRuleForm({ acc, onDone, onCancel }: { acc: string; onDone: () => vo
     staleTime: 60_000,
   })
   const rulesQ = useQuery({
-    queryKey: QK.monitorRules,
-    queryFn: api.monitorRulesList,
+    queryKey: QK.monitorRules(),
+    queryFn: () => api.monitorRulesList(),
     staleTime: 30_000,
   })
   const idQuery = matchId.trim().toLowerCase()
@@ -1847,7 +1849,7 @@ function BatchCreateModal({ onClose, onCreated }: { onClose: () => void; onCreat
     queryFn: () => api.screenerStrategies(undefined, 'all'),
     staleTime: 60_000,
   })
-  const rulesQ = useQuery({ queryKey: QK.monitorRules, queryFn: api.monitorRulesList, staleTime: 30_000 })
+  const rulesQ = useQuery({ queryKey: QK.monitorRules(), queryFn: () => api.monitorRulesList(), staleTime: 30_000 })
 
   const m = useMutation({
     mutationFn: () =>
@@ -2092,6 +2094,21 @@ function BatchCreateModal({ onClose, onCreated }: { onClose: () => void; onCreat
 }
 
 export function Paper() {
+  const { market } = useMarket()
+  return <PaperMarket key={market} />
+}
+
+function PaperMarket() {
+  const { market } = useMarket()
+  if (market !== 'cn') {
+    return (
+      <MarketNotSupportedHint
+        pageName="模拟盘"
+        reason="账户、撮合与 T+1 结算按 A 股口径运行"
+        showGuide={false}
+      />
+    )
+  }
   const qc = useQueryClient()
   // 新建账户草稿 id: 打开弹窗时生成, 关闭即丢弃, 不写任何持久状态。
   const [draftId, setDraftId] = useState<string | null>(null)

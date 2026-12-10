@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 from datetime import date
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
@@ -30,7 +31,7 @@ def _reconcile_index_asset_type(rule: dict, repo) -> dict:
     stock, 导致监控中心显示「个股」、引擎在股票轮评估 (指数/ETF symbol 永不命中)。
     仅当规则全部 symbols 都 resolve 为同一非 stock 类型时纠正 (混合池不动)。
     """
-    if rule.get("asset_type", "stock") != "stock" or rule.get("scope") != "symbols":
+    if rule.get("market", "cn") != "cn" or rule.get("asset_type", "stock") != "stock" or rule.get("scope") != "symbols":
         return rule
     symbols = [s for s in rule.get("symbols", []) if s]
     if not symbols:
@@ -86,6 +87,7 @@ class SectorTargetModel(BaseModel):
 
 class RuleModel(BaseModel):
     id: str
+    market: Literal["cn", "hk", "us"] = "cn"
     name: str
     enabled: bool = True
     type: str          # strategy | signal | price | market | sector | abnormal
@@ -130,8 +132,22 @@ class RuleModel(BaseModel):
 
 # ── 字段选项 ─────────────────────────────────────────────
 @router.get("/options")
-def get_options(request: Request):
+def get_options(request: Request, market: Literal["cn", "hk", "us"] = "cn"):
     """返回可选字段、信号列、运算符、枚举,供前端表单使用。"""
+    if market != "cn":
+        return {
+            "market": market,
+            "threshold_fields": [{"key": key, "label": label} for key, label in monitor_rules.FOREIGN_REALTIME_FIELDS.items()],
+            "builtin_signals": [], "custom_signals": [],
+            "operators": [">", ">=", "<", "<=", "==", "!="],
+            "types": [{"key": "price", "label": "价格/涨跌"}],
+            "scopes": [{"key": "symbols", "label": "指定标的"}, {"key": "watchlist_group", "label": "自选分组"}],
+            "logics": [{"key": "and", "label": "全部满足 (AND)"}, {"key": "or", "label": "任一满足 (OR)"}],
+            "severities": [{"key": "info", "label": "普通"}, {"key": "warn", "label": "警告"}, {"key": "critical", "label": "重要"}],
+            "directions": [], "sector_targets": {"index": [], "concept": [], "industry": []},
+            "intraday_signal_support": {"available": False, "source": None,
+                                        "reason": "港美股分钟信号暂不支持", "max_symbols": 0},
+        }
     from app.indicators.pipeline import ENRICHED_COLUMNS
     from app.services.kline_sync import intraday_monitor_support
     from app.strategy.custom_signals import (
@@ -217,11 +233,12 @@ def get_options(request: Request):
 
 # ── 列表 ───────────────────────────────────────────────
 @router.get("")
-def list_rules(request: Request):
+def list_rules(request: Request, market: Literal["cn", "hk", "us"] = "cn"):
     repo = request.app.state.repo
     rules = [
         _reconcile_index_asset_type(r, repo)
         for r in monitor_rules.load_all(_data_dir(request))
+        if r.get("market", "cn") == market
     ]
     from app.services.kline_sync import intraday_monitor_support
 
@@ -271,13 +288,34 @@ def list_rules(request: Request):
             pass
     # 按 created_at 倒序
     rules.sort(key=lambda r: r.get("created_at", ""), reverse=True)
-    return {"rules": rules}
+    if market != "cn":
+        quote_service = getattr(request.app.state, "quote_service", None)
+        status = quote_service.status(market) if quote_service else {}
+        for rule in rules:
+            try:
+                monitor_rules.validate(rule)
+            except ValueError as exc:
+                rule["runtime_warning"] = str(exc)
+                continue
+            if not status.get("realtime_allowed"):
+                rule["runtime_warning"] = status.get("error") or "当前市场实时行情不可用，请配置数据源"
+            elif not status.get("enabled") or status.get("paused"):
+                rule["runtime_warning"] = "实时行情已关闭或暂停"
+            elif not status.get("is_trading_hours"):
+                rule["runtime_warning"] = "当前市场非交易时段，等待开市"
+            elif status.get("error"):
+                rule["runtime_warning"] = status["error"]
+    return {"rules": rules, "market": market}
 
 
 # ── 新建 / 更新 ────────────────────────────────────────
 @router.post("")
 def save_rule(req: RuleModel, request: Request):
     rule = monitor_rules.normalize(req.model_dump())
+    try:
+        monitor_rules.validate(rule)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     rule = _reconcile_index_asset_type(rule, request.app.state.repo)
     # 连板梯队封单监控 (type=ladder) 依赖五档盘口数据, 需 Pro+ (DEPTH5_BATCH 能力)。
     # 无能力时拒绝创建, 避免规则存了却永远无法触发。
@@ -309,15 +347,13 @@ def save_rule(req: RuleModel, request: Request):
             raise HTTPException(status_code=400, detail=str(e)) from e
     # 编辑现有规则时, 保留原 created_at (避免按时间排序时位置跳动)
     existing = monitor_rules.load_one(_data_dir(request), rule["id"])
+    if existing and existing.get("market", "cn") != rule["market"]:
+        raise HTTPException(status_code=409, detail="已有规则不能跨市场覆盖，请新建规则")
     # 批次派生规则由「持仓提醒」页托管, 监控中心只读 (启停/改/删均回持仓页)
     if existing and existing.get("lot_id"):
         raise HTTPException(status_code=409, detail="该规则由「持仓提醒」页托管, 请在持仓提醒页修改")
     if existing and existing.get("created_at"):
         rule["created_at"] = existing["created_at"]
-    try:
-        monitor_rules.validate(rule)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
     if rule.get("scope") == "watchlist_group":
         # 绑定的分组必须存在 (strategy 层校验形状, 存在性在本层校验)
         from app.services import watchlist as watchlist_service
@@ -365,11 +401,13 @@ def save_rule(req: RuleModel, request: Request):
 
 # ── 删除 ───────────────────────────────────────────────
 @router.delete("/{rule_id}")
-def delete_rule(rule_id: str, request: Request):
+def delete_rule(rule_id: str, request: Request, market: Literal["cn", "hk", "us"] = "cn"):
     if not monitor_rules.ID_RE.match(rule_id):
         raise HTTPException(status_code=400, detail="规则 id 非法")
     # 批次派生规则由「持仓提醒」页托管, 删除需在持仓页操作 (级联清理派生规则)
     existing = monitor_rules.load_one(_data_dir(request), rule_id)
+    if existing and existing.get("market", "cn") != market:
+        raise HTTPException(status_code=404, detail="当前市场不存在该规则")
     if existing and existing.get("lot_id"):
         raise HTTPException(status_code=409, detail="该规则由「持仓提醒」页托管, 请在持仓提醒页删除批次")
     deleted = monitor_rules.delete_one(_data_dir(request), rule_id)

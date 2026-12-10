@@ -11,10 +11,11 @@ import { Link } from 'react-router-dom'
 import { BarChart3, BellRing, Flame, Gauge, LineChart, Link2, Sparkles, Target, TrendingUp, TrendingDown, Coins, Repeat } from 'lucide-react'
 import type { AlertEvent, OverviewMarket } from '@/lib/api'
 import { fmtBigNum } from '@/lib/format'
+import { marketLabel } from '@/lib/market'
 import { toNavItems, type NavItem } from '@/lib/listNav'
 import type { DimensionMembersTarget } from '@/components/DimensionMembersDialog'
 import { SealedBadge } from '@/components/SealedBadge'
-import { scoreColor, fmtPrice, fmtStockPct, pctClass, compactCount, SectionTitle, MiniMetric, KpiCell, StockNameButton } from './shared'
+import { scoreColor, fmtPrice, fmtPercent, fmtStockPct, pctClass, compactCount, SectionTitle, MiniMetric, KpiCell, StockNameButton } from './shared'
 import { EmotionScoreConfigDialog } from './EmotionScoreConfigDialog'
 import {
   IndexTicker, BreadthBar, DistributionBars, EmotionRadar, LadderMini, StockList, HotRankCard, MonitorWidget,
@@ -26,7 +27,7 @@ import { ExternalLinkWidget } from './ExternalLinkWidget'
 /** 渲染上下文: 数据切片与交互回调(由 Dashboard 页提供, 组件不自取数据) */
 export interface WidgetCtx {
   data: OverviewMarket
-  score: number
+  score: number | null
   hasDepth: boolean
   sealedReady: boolean
   isSealedDegrade: boolean
@@ -73,12 +74,14 @@ function EmotionRadarCard({ ctx }: { ctx: WidgetCtx }) {
         <>
           <SectionTitle
             icon={Sparkles}
-            title="情绪雷达"
-            hint={`情绪评分 ${ctx.score}`}
-            onConfig={() => setConfigOpen(true)}
+            title={ctx.data.emotion.scope === 'sample' ? '样本情绪雷达' : '情绪雷达'}
+            hint={ctx.score == null ? '评分不可用' : ctx.data.emotion.scope === 'sample' ? `${ctx.data.emotion.sample_size}只样本 · ${ctx.score}` : `情绪评分 ${ctx.score}`}
+            onConfig={(ctx.data.market ?? 'cn') === 'cn' ? () => setConfigOpen(true) : undefined}
             configTitle="配置情绪评分的计算方式"
           />
-          <EmotionRadar radar={ctx.data.radar} score={ctx.score} />
+          <EmotionRadar radar={ctx.data.radar} score={ctx.score}
+            showEmptyChart={(ctx.data.market ?? 'cn') !== 'cn'} reason={ctx.data.emotion.reason} />
+          {ctx.data.emotion.scope === 'sample' && <p className="text-center text-[10px] text-muted">日线样本情绪，不代表全市场</p>}
         </>,
         { style: { borderColor: `${scoreColor(ctx.score)}40` } },
       )}
@@ -112,8 +115,11 @@ function LadderMetric({ to, label, className, children }: {
 
 function KpiWidget({ ctx }: { ctx: WidgetCtx }) {
   const { data, hasDepth, isSealedDegrade, sealedReady } = ctx
+  const isCn = (data.market ?? 'cn') === 'cn'
   const strongUp = data.breadth.strong_up ?? 0
   const strongDown = data.breadth.strong_down ?? 0
+  const highCount = isCn ? data.limit.limit_up : data.trend.new_high
+  const lowCount = isCn ? data.limit.limit_down : data.trend.new_low
   const upLadder = ladderHref(ctx)
   const downLadder = ladderHref(ctx, 'down')
   const highestTier = data.limit.tiers.find(t => t.boards === data.limit.max_boards)
@@ -124,18 +130,18 @@ function KpiWidget({ ctx }: { ctx: WidgetCtx }) {
       <KpiCell label="个股涨 / 平 / 跌" value={<><span className="text-bull">{data.breadth.up}</span><span className="text-muted">/</span><span className="text-muted">{data.breadth.flat}</span><span className="text-muted">/</span><span className="text-bear">{data.breadth.down}</span></>} sub={`上涨率 ${data.breadth.up_pct.toFixed(1)}%`} />
       <KpiCell label="强势 / 弱势" value={<><span className="text-bull">{strongUp}</span><span className="text-muted">/</span><span className="text-bear">{strongDown}</span></>} sub="涨跌 ≥3%" />
       <KpiCell
-        label={<span className="inline-flex items-center gap-1">涨停 / 跌停<SealedBadge degraded={isSealedDegrade} hasDepth={hasDepth} isHistorical={false} sealedReady={sealedReady} sealedCountsUp={{ real: data.limit.limit_up, fake: data.limit.fake_up ?? 0, pending: 0 }} sealedCountsDown={{ real: data.limit.limit_down, fake: data.limit.fake_down ?? 0, pending: 0 }} rawUp={data.limit.limit_up + (data.limit.fake_up ?? 0)} rawDown={data.limit.limit_down + (data.limit.fake_down ?? 0)} invalidateKeys={['overview-market', 'limit-ladder']} /></span>}
+        label={isCn ? <span className="inline-flex items-center gap-1">涨停 / 跌停<SealedBadge degraded={isSealedDegrade} hasDepth={hasDepth} isHistorical={false} sealedReady={sealedReady} sealedCountsUp={{ real: data.limit.limit_up, fake: data.limit.fake_up ?? 0, pending: 0 }} sealedCountsDown={{ real: data.limit.limit_down, fake: data.limit.fake_down ?? 0, pending: 0 }} rawUp={data.limit.limit_up + (data.limit.fake_up ?? 0)} rawDown={data.limit.limit_down + (data.limit.fake_down ?? 0)} invalidateKeys={['overview-market', 'limit-ladder']} /></span> : '60日新高 / 新低'}
         value={<>
-          <LadderMetric to={upLadder} label={`查看涨停梯队，${data.limit.limit_up}只`} className="text-bull">{data.limit.limit_up}</LadderMetric>
+          <LadderMetric to={upLadder} label={`查看${isCn ? '涨停' : '强度'}梯队，${highCount}只`} className="text-bull">{highCount}</LadderMetric>
           <span className="text-muted">/</span>
-          <LadderMetric to={downLadder} label={`查看跌停梯队，${data.limit.limit_down}只`} className="text-bear">{data.limit.limit_down}</LadderMetric>
+          <LadderMetric to={downLadder} label={`查看${isCn ? '跌停' : '强度'}梯队，${lowCount}只`} className="text-bear">{lowCount}</LadderMetric>
         </>}
-        sub={`封板率 ${(data.limit.seal_rate ?? 0).toFixed(0)}%`}
+        sub={isCn ? `封板率 ${(data.limit.seal_rate ?? 0).toFixed(0)}%` : '按当前市场日线统计'}
       />
       <KpiCell
-        label="最高连板"
-        value={<LadderMetric to={upLadder} label={`查看连板梯队，最高${highestBoards}`} className="text-accent">{highestBoards}</LadderMetric>}
-        sub={topStocks.length ? (
+        label={isCn ? '最高连板' : '新高占比'}
+        value={isCn ? <LadderMetric to={upLadder} label={`查看连板梯队，最高${highestBoards}`} className="text-accent">{highestBoards}</LadderMetric> : `${data.breadth.total ? (data.trend.new_high / data.breadth.total * 100).toFixed(1) : '0'}%`}
+        sub={isCn && topStocks.length ? (
           <span className="flex gap-1.5">
             {topStocks.map(stock => (
               <StockNameButton key={stock.symbol} symbol={stock.symbol} name={stock.name}
@@ -144,39 +150,42 @@ function KpiWidget({ ctx }: { ctx: WidgetCtx }) {
               />
             ))}
           </span>
-        ) : `梯队 ${data.limit.tiers.length}`}
+        ) : isCn ? `梯队 ${data.limit.tiers.length}` : '基于本地日线样本'}
       />
       <KpiCell label="成交额" value={fmtBigNum(data.amount.total)} sub={`均额 ${fmtBigNum(data.amount.avg)}`} />
-      <KpiCell label="换手 / 量比" value={`${fmtPrice(data.activity.avg_turnover, 1)}% / ${fmtPrice(data.activity.vol_ratio, 2)}`} sub={`高换手 ${data.activity.high_turnover} · 放量占比 ${fmtPrice(data.activity.high_vol_ratio, 1)}%`} tone="accent" />
+      <KpiCell label="换手 / 量比" value={`${fmtPercent(data.activity.avg_turnover, 1)} / ${fmtPrice(data.activity.vol_ratio, 2)}`} sub={`高换手 ${compactCount(data.activity.high_turnover)} · 放量占比 ${fmtPercent(data.activity.high_vol_ratio, 1)}`} tone="accent" />
     </div>
   )
 }
 
 function TrendWidget({ ctx }: { ctx: WidgetCtx }) {
   const { data } = ctx
+  const isCn = (data.market ?? 'cn') === 'cn'
+  const extremes = data.trend.new_high + data.trend.new_low
+  const highRatio = extremes ? fmtPercent(data.trend.new_high / extremes * 100) : isCn ? '50%' : '—'
   return (
     <div className="flex h-full flex-col">
       <div>
         <SectionTitle icon={LineChart} title="趋势强度"
           action={ctx.hasExtensionRoute('/regime') ? { to: '/regime', label: '市场环境' } : undefined} />
         <div className="grid grid-cols-3 gap-1.5">
-          <MiniMetric label="站上MA5" value={`${data.trend.above_ma5_pct.toFixed(0)}%`} cls="text-accent" />
-          <MiniMetric label="站上MA20" value={`${data.trend.above_ma20_pct.toFixed(0)}%`} cls="text-accent" />
-          <MiniMetric label="站上MA60" value={`${data.trend.above_ma60_pct.toFixed(0)}%`} cls="text-accent" />
+          <MiniMetric label="站上MA5" value={fmtPercent(data.trend.above_ma5_pct)} cls="text-accent" />
+          <MiniMetric label="站上MA20" value={fmtPercent(data.trend.above_ma20_pct)} cls="text-accent" />
+          <MiniMetric label="站上MA60" value={fmtPercent(data.trend.above_ma60_pct)} cls="text-accent" />
           <MiniMetric label="60日新高" value={`${compactCount(data.trend.new_high)}`} cls="text-bull" />
           <MiniMetric label="60日新低" value={`${compactCount(data.trend.new_low)}`} cls="text-bear" />
-          <MiniMetric label="高低比" value={`${data.trend.new_high + data.trend.new_low > 0 ? Math.round(data.trend.new_high / (data.trend.new_high + data.trend.new_low) * 100) : 50}%`} cls={data.trend.new_high >= data.trend.new_low ? 'text-bull' : 'text-bear'} />
+          <MiniMetric label="高低比" value={highRatio} cls={data.trend.new_high >= data.trend.new_low ? 'text-bull' : 'text-bear'} />
         </div>
       </div>
       <div className="mt-1.5 border-t border-border pt-1.5">
-        <SectionTitle icon={Target} title="实用监控" hint="盘中观察" />
+        <SectionTitle icon={Target} title={isCn ? '实用监控' : '强度观察'} hint={isCn ? '盘中观察' : '日线样本'} />
         <div className="grid grid-cols-3 gap-1.5">
-          <MiniMetric label="炸板" value={`${data.limit.broken ?? 0}`} cls="text-warning" />
-          <MiniMetric label="跌停" value={`${data.limit.limit_down ?? 0}`} cls="text-bear" />
-          <MiniMetric label="站上MA60" value={`${data.trend.above_ma60_pct.toFixed(0)}%`} cls="text-accent" />
+          <MiniMetric label={isCn ? '炸板' : '当日强势'} value={`${isCn ? data.limit.broken ?? 0 : data.breadth.strong_up ?? 0}`} cls="text-warning" />
+          <MiniMetric label={isCn ? '跌停' : '当日弱势'} value={`${isCn ? data.limit.limit_down ?? 0 : data.breadth.strong_down ?? 0}`} cls="text-bear" />
+          <MiniMetric label="站上MA60" value={fmtPercent(data.trend.above_ma60_pct)} cls="text-accent" />
           <MiniMetric label="新高/新低" value={`${compactCount(data.trend.new_high)}/${compactCount(data.trend.new_low)}`} cls={data.trend.new_high >= data.trend.new_low ? 'text-bull' : 'text-bear'} />
-          <MiniMetric label="高换手数" value={`${data.activity.high_turnover}`} cls="text-accent" />
-          <MiniMetric label="放量占比" value={`${fmtPrice(data.activity.high_vol_ratio, 1)}%`} cls="text-accent" />
+          <MiniMetric label="高换手数" value={compactCount(data.activity.high_turnover)} cls="text-accent" />
+          <MiniMetric label="放量占比" value={fmtPercent(data.activity.high_vol_ratio, 1)} cls="text-accent" />
         </div>
       </div>
     </div>
@@ -184,13 +193,16 @@ function TrendWidget({ ctx }: { ctx: WidgetCtx }) {
 }
 
 function MonitorSection({ ctx }: { ctx: WidgetCtx }) {
+  const market = ctx.data.market ?? 'cn'
   const monitorHref = ctx.hasExtensionRoute('/monitor') ? '/monitor' : undefined
+  const title = market === 'cn' ? '监控中心' : `监控中心 · ${marketLabel(market)}`
   return (
     <section className="flex h-full min-h-0 flex-col overflow-hidden rounded-card border border-border bg-surface/80 p-1.5">
-      <SectionTitle icon={BellRing} title="监控中心" action={monitorHref ? { to: monitorHref, label: '触发记录' } : undefined} />
+      <SectionTitle icon={BellRing} title={title} action={monitorHref ? { to: monitorHref, label: '触发记录' } : undefined} />
       <div className="min-h-0 flex-1 overflow-y-auto">
         <MonitorWidget
           monitorHref={monitorHref}
+          market={market}
           activeSymbol={ctx.activeSymbol('alert')}
           onStockClick={ctx.openAlert}
         />
@@ -207,6 +219,7 @@ export const WIDGET_DEFS: WidgetDef[] = [
     render: ctx => (
       <div className="grid h-full grid-cols-2 gap-1 md:grid-cols-4">
         {ctx.data.indices.map(item => <IndexTicker key={item.symbol} item={item} />)}
+        {(ctx.data.market ?? 'cn') !== 'cn' && ctx.data.indices.length === 0 && <Link to="/indices" className="col-span-full self-center text-xs text-muted">当前市场指数暂无可用数据，前往指数页同步</Link>}
       </div>
     ),
   },
@@ -240,7 +253,10 @@ export const WIDGET_DEFS: WidgetDef[] = [
   },
   {
     id: 'concept-rank', label: '概念热度', icon: Flame, minW: 3, minH: 6, defW: 6, defH: 8,
-    render: ctx => (
+    render: ctx => (ctx.data.market ?? 'cn') !== 'cn' ? sectionCard(<>
+      <SectionTitle icon={Flame} title="概念数据" />
+      <p className="text-xs text-muted">当前市场未接入概念分类，不使用A股概念扩展表替代。</p>
+    </>) : (
       <HotRankCard title="概念热度" rank={ctx.data.concept_rank}
         configUrl={ctx.hasExtensionRoute('/concept-analysis') ? '/concept-analysis' : undefined}
         activeSymbol={ctx.activeSymbol('concept')}
@@ -250,7 +266,10 @@ export const WIDGET_DEFS: WidgetDef[] = [
   },
   {
     id: 'industry-rank', label: '行业热度', icon: Flame, minW: 3, minH: 6, defW: 6, defH: 8,
-    render: ctx => (
+    render: ctx => (ctx.data.market ?? 'cn') !== 'cn' ? sectionCard(<>
+      <SectionTitle icon={Flame} title="行业数据" />
+      <p className="text-xs text-muted">当前市场未接入行业分类，不使用A股行业扩展表替代。</p>
+    </>) : (
       <HotRankCard title="行业热度" rank={ctx.data.industry_rank}
         configUrl={ctx.hasExtensionRoute('/industry-analysis') ? '/industry-analysis' : undefined}
         activeSymbol={ctx.activeSymbol('industry')}
@@ -294,6 +313,16 @@ export const WIDGET_DEFS: WidgetDef[] = [
     id: 'ladder', label: '涨停梯队', icon: Flame, minW: 3, minH: 6, defW: 4, defH: 8,
     render: ctx => {
       const to = ladderHref(ctx)
+      if ((ctx.data.market ?? 'cn') !== 'cn') return sectionCard(<>
+        <SectionTitle icon={Flame} title="强度梯队" action={to ? { to, label: '完整梯队' } : undefined} hint="日线样本" />
+        <div className="grid grid-cols-2 gap-1.5">
+          <MiniMetric label="60日新高" value={compactCount(ctx.data.trend.new_high)} cls="text-bull" />
+          <MiniMetric label="60日新低" value={compactCount(ctx.data.trend.new_low)} cls="text-bear" />
+          <MiniMetric label="当日强势 ≥3%" value={compactCount(ctx.data.breadth.strong_up)} cls="text-bull" />
+          <MiniMetric label="当日弱势 ≥3%" value={compactCount(ctx.data.breadth.strong_down)} cls="text-bear" />
+        </div>
+        <p className="mt-2 text-[11px] text-muted">完整梯队按20日动量分档，请前往查看。</p>
+      </>)
       return sectionCard(
         <>
           <SectionTitle icon={Flame} title="涨停梯队"
@@ -322,6 +351,17 @@ const _DEF_INDEX = new Map(WIDGET_DEFS.map(d => [d.id, d]))
 
 export function widgetDef(id: WidgetType): WidgetDef | undefined {
   return _DEF_INDEX.get(id)
+}
+
+export function widgetLabel(id: WidgetType, market: OverviewMarket['market'] = 'cn'): string {
+  if (market !== 'cn') {
+    if (id === 'ladder') return '强度梯队'
+    if (id === 'trend') return '趋势强度 / 强度观察'
+    if (id === 'concept-rank') return '概念数据'
+    if (id === 'industry-rank') return '行业数据'
+    if (id === 'monitor') return `${marketLabel(market)}监控中心`
+  }
+  return widgetDef(id)?.label ?? id
 }
 
 export function isKnownWidgetType(t: string): boolean {

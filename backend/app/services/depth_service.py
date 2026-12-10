@@ -27,7 +27,6 @@ import threading
 import time
 from datetime import date
 from datetime import time as dt_time
-from pathlib import Path
 
 import polars as pl
 

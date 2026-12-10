@@ -46,8 +46,6 @@ const CODEX_PROVIDER = 'codex_cli'
 const OPENAI_PROVIDER = 'openai'
 const OPENAI_COMPAT_PROVIDER = 'openai_compat'
 const CODEX_COMMAND = 'codex'
-const DEFAULT_CODEX_MODEL = 'gpt-5.6-sol'
-const DEFAULT_CODEX_REASONING_EFFORT = 'xhigh'
 const DEFAULT_REASONING_EFFORT = 'high'
 const EMPTY_CUSTOM_DRAFT = { provider: OPENAI_COMPAT_PROVIDER, baseUrl: '', model: '', protocol: 'chat_completions' }
 const SAVED_CODEX_OPTION_VALUE = '__saved_codex_config__'
@@ -179,7 +177,7 @@ const PRESETS: AiPreset[] = [
   { label: '通义千问', url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-3.6plus', website: 'https://tongyi.aliyun.com/', websiteLabel: 'tongyi.aliyun.com', description: '阿里云 DashScope 兼容模式接口。' },
   { label: '智谱 GLM', url: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-5.2', website: 'https://open.bigmodel.cn/', websiteLabel: 'open.bigmodel.cn', description: '智谱 AI 官方 OpenAI 兼容接口。' },
   { label: 'OpenDesign Go', url: 'https://amr-link.open-design.ai/v1', model: 'deepseek-v4.1-flash', protocol: 'chat_completions', website: 'https://go.open-design.ai/', websiteLabel: 'go.open-design.ai', description: 'OpenDesign Go OpenAI 兼容接口，支持 DeepSeek 等主流语言模型，接口地址已预设。' },
-  { label: 'Codex CLI', provider: CODEX_PROVIDER, url: '', model: DEFAULT_CODEX_MODEL, codexCommand: CODEX_COMMAND, website: 'https://developers.openai.com/codex/noninteractive', websiteLabel: 'codex exec', description: '调用本机 Codex CLI 的 codex exec, 适合已登录 ChatGPT/Codex 的本地环境。' },
+  { label: 'Codex CLI', provider: CODEX_PROVIDER, url: '', model: '', codexCommand: CODEX_COMMAND, website: 'https://developers.openai.com/codex/noninteractive', websiteLabel: 'codex exec', description: '调用本机 Codex CLI 的 codex exec, 默认跟随本机 CLI 的模型配置 (含自定义网关)。' },
 ]
 
 const findPreset = (provider: string, baseUrl: string, codexCommand: string) => PRESETS.find(p => {
@@ -447,7 +445,7 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
     if (p.provider === CODEX_PROVIDER) {
       setProvider(CODEX_PROVIDER)
       setCodexModel(p.model)
-      setCodexReasoningEffort(DEFAULT_CODEX_REASONING_EFFORT)
+      setCodexReasoningEffort('')
       setCodexCommand(CODEX_COMMAND)
       return
     }

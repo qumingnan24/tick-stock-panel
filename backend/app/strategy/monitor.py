@@ -434,6 +434,7 @@ class MonitorRuleEngine:
     @staticmethod
     def _rule_state_signature(rule: dict) -> tuple[Any, ...]:
         return (
+            rule.get("market", "cn"),
             rule.get("type"),
             rule.get("strategy_id"),
             rule.get("score_min"),
@@ -603,7 +604,8 @@ class MonitorRuleEngine:
 
     def evaluate(self, df: pl.DataFrame, asset_type: str = "stock",
                  reset_strategy_results: bool = True,
-                 rule_types: frozenset[str] | None = None) -> list[dict]:
+                 rule_types: frozenset[str] | None = None,
+                 market: str = "cn") -> list[dict]:
         """行情更新后评估规则。
 
         按 asset_type 只评估匹配资产类型的规则; ETF 规则应传 ETF enriched 快照。
@@ -622,7 +624,12 @@ class MonitorRuleEngine:
         if not self._rules or df.is_empty():
             return []
 
-        if self._data_dir is not None:
+        if market != "cn":
+            from app.markets import market_of
+
+            df = df.filter(pl.col("symbol").map_elements(market_of, return_dtype=pl.String) == market)
+            reset_strategy_results = False
+        if self._data_dir is not None and market == "cn":
             from app.services.daily_health import DailyIntegrityError, assert_usable
             try:
                 assert_usable(self._data_dir, asset_type)
@@ -642,7 +649,7 @@ class MonitorRuleEngine:
         matrix_rules: list[dict] = []
         params_map: dict[str, dict] = {}
         overrides_map: dict[str, dict] = {}
-        if self._strategy_engine is not None:
+        if self._strategy_engine is not None and market == "cn":
             for rule in list(self._rules.values()):
                 if (
                     not rule.get("enabled", True)
@@ -720,6 +727,15 @@ class MonitorRuleEngine:
         # list() 快照: 本方法跑在行情轮询线程, API 线程同时 add/remove 规则
         # 会触发 "dictionary changed size during iteration", 整轮告警丢失
         for rule_id, rule in list(self._rules.items()):
+            if rule.get("market", "cn") != market:
+                continue
+            if market != "cn":
+                from app.strategy.monitor_rules import validate
+
+                try:
+                    validate(rule)
+                except ValueError:
+                    continue
             if rule.get("asset_type", "stock") != asset_type:
                 continue
             if rule_types is not None and rule.get("type", "signal") not in rule_types:
@@ -789,6 +805,7 @@ class MonitorRuleEngine:
 
             ev = {
                 "ts": int(now * 1000),
+                "market": rule.get("market", "cn"),
                 "rule_id": rule["id"],
                 "rule_name": rule.get("name", ""),
                 "strategy_id": None,
@@ -1157,6 +1174,7 @@ class MonitorRuleEngine:
 
             ev = {
                 "ts": int(now * 1000),
+                "market": rule.get("market", "cn"),
                 "rule_id": rule["id"],
                 "rule_name": rule.get("name", ""),
                 "strategy_id": rule.get("strategy_id") if rtype == "strategy" else None,

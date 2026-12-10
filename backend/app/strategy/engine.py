@@ -1821,9 +1821,11 @@ class StrategyEngine:
             exprs.append(
                 pl.col("close") * pl.col("float_shares") <= bf["float_cap_max"]
             )
-        if bf.get("amount_min") is not None:
+        foreign_only = "symbol" in df.columns and bool(df["symbol"].str.to_uppercase().str.contains(r"\.(HK|US)$").all())
+        amount_available = "amount" in df.columns and bool(df["amount"].is_not_null().any())
+        if bf.get("amount_min") is not None and (not foreign_only or amount_available):
             exprs.append(pl.col("amount") >= bf["amount_min"])
-        if bf.get("amount_max") is not None:
+        if bf.get("amount_max") is not None and (not foreign_only or amount_available):
             exprs.append(pl.col("amount") <= bf["amount_max"])
         # 换手率
         if bf.get("turnover_min") is not None and "turnover_rate" in df.columns:
@@ -1831,7 +1833,8 @@ class StrategyEngine:
         if bf.get("turnover_max") is not None and "turnover_rate" in df.columns:
             exprs.append(pl.col("turnover_rate") <= bf["turnover_max"])
         if bf.get("exclude_st") and "name" in df.columns:
-            exprs.append(~pl.col("name").str.contains("(?i)ST|\\*ST|退"))
+            foreign = pl.col("symbol").str.to_uppercase().str.contains(r"\.(HK|US)$")
+            exprs.append(foreign | ~pl.col("name").str.contains("(?i)ST|\\*ST|退"))
         # 板块过滤
         boards = bf.get("boards")
         if boards and isinstance(boards, list) and len(boards) > 0:
@@ -1858,7 +1861,7 @@ class StrategyEngine:
                 elif b == "北交所":
                     board_exprs.append(pl.col("symbol").str.contains(r"\.BJ$"))
             if board_exprs:
-                exprs.append(pl.any_horizontal(board_exprs))
+                exprs.append(pl.col("symbol").str.to_uppercase().str.contains(r"\.(HK|US)$") | pl.any_horizontal(board_exprs))
         if exprs:
             return pl.all_horizontal(exprs)
         return None

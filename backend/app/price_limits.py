@@ -53,6 +53,8 @@ _GEM_PREFIXES = ("300", "301", "302")
 
 
 def board_limit_pct(symbol: str) -> float:
+    if symbol.upper().endswith((".HK", ".US")):
+        return float("nan")
     if symbol.endswith(".BJ"):
         return BEIJING_BOARD_LIMIT
     if symbol.startswith((*_GEM_PREFIXES, "688", "689")):
@@ -193,7 +195,8 @@ def polars_price_limit_pct(
         & (trade_date < pl.lit(MAIN_BOARD_ST_LIMIT_CHANGE_DATE))
     )
     return (
-        pl.when(legacy_main_st).then(LEGACY_MAIN_BOARD_ST_LIMIT)
+        pl.when(symbol.str.to_uppercase().str.contains(r"\.(HK|US)$")).then(None)
+        .when(legacy_main_st).then(LEGACY_MAIN_BOARD_ST_LIMIT)
         .otherwise(base)
         .cast(pl.Float64)
     )
@@ -313,9 +316,11 @@ def numpy_limit_price(
 ) -> np.ndarray:
     """NumPy counterpart of :func:`polars_limit_price`."""
     sign = 1 if up else -1
-    numerator = np.rint((1.0 + sign * limit_pct) * 100.0).astype(np.int64)
+    has_limit = np.isfinite(limit_pct)
+    numerator = np.zeros(limit_pct.shape, dtype=np.int64)
+    numerator[has_limit] = np.rint((1.0 + sign * limit_pct[has_limit]) * 100.0).astype(np.int64)
     result = np.full(previous.shape, np.nan, dtype=np.float64)
-    finite = np.isfinite(previous)
+    finite = np.isfinite(previous) & has_limit
     cents = np.floor(previous[finite] * 100.0 + 0.5).astype(np.int64)
     result[finite] = (
         ((cents * numerator[finite] + 50) // 100).astype(np.float64) / 100.0

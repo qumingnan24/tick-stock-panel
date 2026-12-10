@@ -31,6 +31,7 @@ import { cnSignal } from '@/lib/signals'
 import { useCustomSignalNames } from '@/lib/useCustomSignalNames'
 import { SignalPicker } from '@/components/screener/SignalPicker'
 import { startBacktest, stopBacktest, tryReconnect, useBacktestTask } from '@/lib/backtestTask'
+import { useMarket } from '@/lib/market'
 import { useDataStatus, useCapabilities } from '@/lib/useSharedQueries'
 import { EmptyState } from '@/components/EmptyState'
 import { WarmupBadge } from '@/components/WarmupBadge'
@@ -992,9 +993,22 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   onLoadConsumed?: () => void
   snapshotInput?: DailySnapshotScope & { ref: DailySnapshotRef }
 }) {
+  const { market } = useMarket()
+  return <StrategyBacktestMarket key={market} loadCandidate={loadCandidate} onLoadConsumed={onLoadConsumed} snapshotInput={snapshotInput} />
+}
+
+function StrategyBacktestMarket({ loadCandidate, onLoadConsumed, snapshotInput }: {
+  loadCandidate?: ResearchCandidate | null
+  onLoadConsumed?: () => void
+  snapshotInput?: DailySnapshotScope & { ref: DailySnapshotRef }
+}) {
+  const { market } = useMarket()
   const queryClient = useQueryClient()
   const signalNames = useSignalNames()
-  const [saved] = useState(() => storage.strategyBacktestLast.get(null))
+  const [saved] = useState(() => {
+    const previous = storage.strategyBacktestLast.get(null)
+    return (previous?.market ?? 'cn') === market ? previous : null
+  })
   const [selectedStrategy, setSelectedStrategy] = useState<string | null>(saved?.selectedStrategy ?? null)
   const [strategyGroup, setStrategyGroup] = useState<StrategyGroup>('all')
   const [libraryGroup, setLibraryGroup] = useState('all')
@@ -1023,7 +1037,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
       : saved?.exitFill ?? (saved?.matching === 'open_t' ? 'close_t' : saved?.matching) ?? (saved ? 'close_t' : 'open_t+1'),
   )
   const [fees, setFees] = useState(saved?.fees ?? '2')
-  const [stampTax, setStampTax] = useState(saved?.stampTax ?? '1')
+  const [stampTax, setStampTax] = useState(saved?.stampTax ?? (market === 'hk' ? '1' : market === 'us' ? '0' : '0.5'))
   const [slippage, setSlippage] = useState(saved?.slippage ?? '5')
   const [maxPositions, setMaxPositions] = useState(saved?.maxPositions ?? '10')
   const [maxExposure, setMaxExposure] = useState(saved?.maxExposure ?? '100')
@@ -1056,7 +1070,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   const [settingsOpen, setSettingsOpen] = useState(false)
   // 分钟K成交价细化: 不改变信号日或成交日, 依赖分钟K批量数据
   const { data: caps } = useCapabilities()
-  const hasMinuteBatch = !!caps?.capabilities?.['kline.minute.batch']
+  const hasMinuteBatch = market === 'cn' && !!caps?.capabilities?.['kline.minute.batch']
   const toggleMinuteFill = () => {
     if (!hasMinuteBatch) return
     if (highGranularity) {
@@ -1198,7 +1212,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   })
 
   const activeTask = useBacktestTask()
-  const backtestTask = activeTask?.snapshotId === snapshotInput?.ref.snapshot_id ? activeTask : null
+  const backtestTask = activeTask?.snapshotId === snapshotInput?.ref.snapshot_id && (activeTask?.market ?? 'cn') === market ? activeTask : null
   const isPending = backtestTask?.isPending ?? false
   const saveCandidate = useMutation({
     mutationFn: () => {
@@ -1213,14 +1227,19 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   })
 
   const dataStatus = useDataStatus()
+  const foreignStatus = useQuery({
+    queryKey: QK.marketDataStatus(market),
+    queryFn: () => api.marketDataStatus(market),
+    enabled: market !== 'cn',
+  })
   const backtestDataStatus = assetType === 'etf'
     ? dataStatus.data?.etf_enriched
     : dataStatus.data?.enriched
-  const earliestDate = backtestDataStatus?.earliest_date ?? null
+  const earliestDate = market === 'cn' ? backtestDataStatus?.earliest_date ?? null : foreignStatus.data?.earliest_date ?? null
   // 预热/同步/修复期间统计为 null 是未知态 (stats_pending 契约, 同 Dashboard.isDataStatusPending),
   // 不得误判成"缺数据"禁用回测 — 等真实统计就绪再判
   const statsPending = dataStatus.data?.stats_pending === true || dataStatus.data?.indicators_ready === false
-  const backtestDataUnavailable = !snapshotInput && dataStatus.isSuccess && !statsPending && !earliestDate
+  const backtestDataUnavailable = !snapshotInput && (market === 'cn' ? dataStatus.isSuccess && !statsPending : foreignStatus.isSuccess) && !earliestDate
   const backtestDataLabel = assetType === 'etf' ? 'ETF 指标数据' : '股票指标数据'
 
   const resetConfigFromDetail = (detail: StrategyDetail) => {
@@ -1290,6 +1309,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
       setTradePage(0)
       if (snapshotInput) return
       storage.strategyBacktestLast.set({
+        market,
         selectedStrategy,
         symbols,
         assetType,
@@ -1359,6 +1379,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
     startBacktest({
       strategy_id: selectedStrategy,
       asset_type: assetType,
+      market,
       price_basis: priceBasis,
       snapshot: snapshotInput?.ref,
       symbols: symbols ? symbols.split(',').map(s => s.trim()).filter(Boolean) : null,
@@ -1408,7 +1429,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   }, [backtestTask?.error, result?.error, start])
 
   const regimeRecompute = useMutation({
-    mutationFn: () => api.regimeRecompute(regimeGapStart ?? undefined, end || undefined),
+    mutationFn: () => api.regimeRecompute(regimeGapStart ?? undefined, end || undefined, market),
     onSuccess: data => {
       toast(`环境数据补算完成 (新增 ${data.computed} 天)，自动重新回测`, 'success')
       // 数据已变, 必须 force: 已失败任务的 error 同样被 5 分钟任务缓存保留,
@@ -1842,8 +1863,8 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
           aria-describedby={dynamicMode ? 'strategy-dynamic-price-help' : undefined}
         >
           <option value="qfq">前复权</option>
-          <option value="hfq">后复权</option>
-          {(dynamicAvailable || dynamicMode) && <option value="dynamic">动态复权</option>}
+          {market === 'cn' && <option value="hfq">后复权</option>}
+          {market === 'cn' && (dynamicAvailable || dynamicMode) && <option value="dynamic">动态复权</option>}
         </select>
       </label>
       {dynamicMode && <p id="strategy-dynamic-price-help" className="text-xs leading-5 text-secondary">
@@ -2290,7 +2311,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
             <input type="number" min={0} value={fees} onChange={e => setFees(e.target.value)} className={INPUT_CLS} />
           </div>
           <div>
-            <label className="text-[10px] font-medium text-secondary block mb-1">印花税 ‰</label>
+            <label className="text-[10px] font-medium text-secondary block mb-1">印花税 ‰ {market === 'hk' ? '（双边）' : '（卖出）'}</label>
             <input type="number" min={0} value={stampTax} onChange={e => setStampTax(e.target.value)} className={INPUT_CLS} />
           </div>
           <div>
@@ -3299,19 +3320,19 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                       )
                     })}
                   </div>
-                  <label className="flex items-center gap-2 text-xs text-secondary">
+                  {market === 'cn' && <label className="flex items-center gap-2 text-xs text-secondary">
                     <input
                       type="checkbox"
                       checked={!!basicFilter.exclude_st}
                       onChange={e => updateBasicFilter('exclude_st', e.target.checked)}
                     />
                     排除 ST / 退市
-                  </label>
+                  </label>}
                   <div className="text-[11px] leading-5 text-muted">
                     字段与策略设置「基础参数」一致，初始值取自策略配置；清空某项即改为不限（会覆盖策略原值）。
                   </div>
                   <div className="flex flex-wrap gap-1.5">
-                    {BOARD_OPTIONS.map(board => {
+                    {(market === 'cn' ? BOARD_OPTIONS : []).map(board => {
                       const boards = Array.isArray(basicFilter.boards) ? basicFilter.boards : []
                       const checked = boards.includes(board)
                       return (

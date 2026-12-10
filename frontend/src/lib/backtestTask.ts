@@ -25,6 +25,7 @@ export interface BacktestProgress {
 
 export interface BacktestTask {
   id: number
+  market?: string
   snapshotId?: string
   isPending: boolean
   result: StrategyBacktestResult | null
@@ -216,6 +217,7 @@ export function startBacktest(params: {
   mode?: 'position' | 'full'
   holding_days?: number
   asset_type?: 'stock' | 'etf'
+  market?: 'cn' | 'hk' | 'us'
   minute_fill?: boolean
   price_basis?: BacktestPriceBasis
   snapshot?: DailySnapshotRef
@@ -232,7 +234,7 @@ export function startBacktest(params: {
   }
   const id = ++taskSeq
   current = {
-    id, snapshotId: params.snapshot?.snapshot_id, isPending: true,
+    id, market: params.market ?? 'cn', snapshotId: params.snapshot?.snapshot_id, isPending: true,
     result: null, progress: null, error: null, reconnecting: false,
   }
   emit()
@@ -258,6 +260,7 @@ export function startBacktest(params: {
     mode: params.mode,
     holding_days: params.holding_days,
     asset_type: params.asset_type,
+    market: params.market,
     minute_fill: params.minute_fill,
     price_basis: params.price_basis,
     snapshot: params.snapshot ? JSON.stringify(params.snapshot) : undefined,
@@ -350,7 +353,7 @@ export function tryReconnect(): boolean {
       snapshotId = (JSON.parse(snapshot) as DailySnapshotRef | null)?.snapshot_id
     } catch { /* 服务端会返回快照标识无效 */ }
   }
-  current = { id, snapshotId, isPending: true, result: null, progress: null, error: null, reconnecting: false }
+  current = { id, market: new URLSearchParams(qs).get('market') ?? 'cn', snapshotId, isPending: true, result: null, progress: null, error: null, reconnecting: false }
   emit()
   connectSSE(`/api/backtest/strategy/stream?${qs}`)
   return true

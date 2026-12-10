@@ -112,6 +112,20 @@ class TickFlowProvider:
         seg = seg.with_columns(_timestamp_to_beijing_datetime(pl.col("timestamp")).alias("datetime"))
         return normalize_daily(seg, source=self.name)
 
+    def get_forward_daily(
+        self, symbols, start_time, end_time, *, batch_size=100, rpm=60, on_chunk_done=None,
+    ) -> pl.DataFrame:
+        from app.services.kline_sync import sync_daily_batch
+
+        failed = []
+        result = sync_daily_batch(
+            symbols, start_time=start_time, end_time=end_time, adjust="forward",
+            batch_size=batch_size, rpm=rpm, on_chunk_done=on_chunk_done, failed_out=failed,
+        )
+        if failed:
+            raise ProviderRequestError("港美股前复权投影获取失败")
+        return result
+
     def get_adj_factors(
         self,
         symbols: list[str],
@@ -218,6 +232,35 @@ class TickFlowProvider:
         else:
             return pl.DataFrame()
         return pl.DataFrame(resp or [])
+
+    def get_realtime_symbols(self, symbols: list[str], asset_type: AssetType = "stock") -> list[dict]:
+        from app.data_providers.capability_set import Cap
+        from app.data_providers.rate_limits import chunked, resolve_limit, sleep_between_batches
+        from app.tickflow.client import get_paid_realtime_client
+        from app.tickflow.policy import detect_capabilities
+
+        client = get_paid_realtime_client()
+        if client is None:
+            raise ProviderRequestError("按标的实时行情需要配置有效的 TickFlow Key")
+        capset = detect_capabilities()
+        capability = Cap.QUOTE_BATCH if capset.has(Cap.QUOTE_BATCH) else Cap.QUOTE_BY_SYMBOL
+        if not capset.has(capability):
+            raise ProviderRequestError("当前 TickFlow Key 未提供按标的实时行情能力")
+        limit = resolve_limit(capset, capability, default_batch=5)
+        records = []
+        for offset, batch in enumerate(chunked(symbols, limit.batch)):
+            sleep_between_batches(offset + 1, limit.rpm)
+            incoming = _sdk_call_with_deadline(lambda batch=batch: client.quotes.get(symbols=batch))
+            for item in incoming or []:
+                quote = dict(item)
+                extra = quote.pop("ext", None) or {}
+                for column in ("change_pct", "change_amount", "amplitude", "turnover_rate"):
+                    if quote.get(column) is None:
+                        quote[column] = extra.get(column)
+                if quote.get("name") is None:
+                    quote["name"] = extra.get("name")
+                records.append(quote)
+        return records
 
     def get_depth_batch(self, symbols: list[str]) -> dict[str, dict]:
         if not symbols:

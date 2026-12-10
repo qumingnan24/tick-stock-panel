@@ -88,8 +88,9 @@ def _known_time(column: str) -> pl.Expr:
 class EntryInputData:
     """Capture the consumed history once, or read the same content on replay."""
 
-    def __init__(self, data_dir: Path, version: str | None = None):
+    def __init__(self, data_dir: Path, version: str | None = None, *, market: str = "cn"):
         self.data_dir = Path(data_dir)
+        self.market = market
         self.root = self.data_dir / "backtest_filter_data"
         self.version = version
         self._manifest = None
@@ -159,12 +160,34 @@ class EntryInputData:
 
         def read():
             start, end, _ = self._scope
-            frame = load_regime_history(self.data_dir)
+            if self.market == "cn":
+                frame = load_regime_history(self.data_dir)
+            else:
+                from app.services.market_regime import load_history
+
+                frame = load_history(self.data_dir, self.market)
             return frame.filter(pl.col("date").is_between(start, end)) if "date" in frame.columns else frame
 
-        return self._load(_BUILTIN, "内置市场环境", read)
+        key = _BUILTIN if self.market == "cn" else f"{_BUILTIN}.{self.market}"
+        return self._load(key, "内置市场环境", read)
 
     def calendar(self) -> pl.DataFrame:
+        if self.market != "cn":
+            from zoneinfo import ZoneInfo
+
+            from app.repository import enriched_dirname
+
+            def read_market_calendar():
+                start, end, _ = self._scope
+                local_zone = ZoneInfo("Asia/Hong_Kong" if self.market == "hk" else "America/New_York")
+                dates = []
+                for partition in (self.data_dir / enriched_dirname("stock", self.market)).glob("date=*"):
+                    day = date.fromisoformat(partition.name[5:])
+                    if start - timedelta(days=32) <= day <= end and next(partition.glob("*.parquet"), None):
+                        dates.append((day, datetime.combine(day, time(16), local_zone).astimezone(UTC)))
+                return pl.DataFrame(sorted(dates), schema={"date": pl.Date, "decision_at": pl.Datetime("us", "UTC")}, orient="row")
+
+            return self._load(f"{_CALENDAR}.{self.market}", "市场实际交易日期", read_market_calendar)
         from tivelo_market_cn.calendar import CNCalendar
         from tivelo_market_cn.presets import compile_calendar, installed_calendar_presets
 

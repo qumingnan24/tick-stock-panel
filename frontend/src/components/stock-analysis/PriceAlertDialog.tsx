@@ -15,6 +15,7 @@ import { QK } from '@/lib/queryKeys'
 import { usePreferences } from '@/lib/useSharedQueries'
 import { useDialogBackdrop } from '@/lib/useDialogBackdrop'
 import { fmtAssetPrice, pricePrecision, roundPriceToTick } from '@/lib/format'
+import { marketOfSymbol } from '@/lib/market'
 
 interface Props {
   symbol: string
@@ -48,6 +49,7 @@ export function PriceAlertDialog({
   const tick = 10 ** -digits
   const qc = useQueryClient()
   const backdrop = useDialogBackdrop(onClose)
+  const market = marketOfSymbol(symbol)
   const { data: prefs } = usePreferences()
   const levelsQuery = useQuery({
     queryKey: QK.stockLevels(symbol),
@@ -55,7 +57,10 @@ export function PriceAlertDialog({
     enabled: assetType === 'stock',
     staleTime: 60_000,
   })
-  const rulesQuery = useQuery({ queryKey: QK.monitorRules, queryFn: api.monitorRulesList })
+  const rulesQuery = useQuery({
+    queryKey: QK.monitorRules(market),
+    queryFn: () => api.monitorRulesList(market),
+  })
   const initialTargetValue = initialTarget != null && Number.isFinite(initialTarget) && initialTarget > 0
     ? roundPriceToTick(initialTarget, assetType)
     : null
@@ -148,6 +153,7 @@ export function PriceAlertDialog({
   const save = useMutation({
     mutationFn: () => api.monitorRuleSave({
       id: genRuleId(),
+      market,
       name: `点位提醒 · ${name || symbol} · ${direction === 'up' ? '涨至' : '跌至'}${selectedLabel || fmtAssetPrice(targetValue, assetType)}`,
       enabled: true,
       type: 'price',
@@ -157,7 +163,7 @@ export function PriceAlertDialog({
       sector: null,
       strategy_id: null,
       direction: 'entry',
-      conditions: [{ field: 'close', op: direction === 'up' ? '>=' : '<=', value: targetValue }],
+      conditions: [{ field: market === 'cn' ? 'close' : 'raw_close', op: direction === 'up' ? '>=' : '<=', value: targetValue }],
       logic: 'and',
       cooldown_seconds: cooldown,
       severity: 'warn',
@@ -165,7 +171,7 @@ export function PriceAlertDialog({
       webhook_channels: channels,
     }),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: QK.monitorRules })
+      qc.invalidateQueries({ queryKey: QK.monitorRules(market) })
       toast('点位提醒已创建', 'success')
       onClose()
     },
@@ -177,15 +183,15 @@ export function PriceAlertDialog({
       const { runtime_warning: _runtimeWarning, ...persisted } = rule
       return api.monitorRuleSave({ ...persisted, enabled: !rule.enabled })
     },
-    onSuccess: () => qc.invalidateQueries({ queryKey: QK.monitorRules }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: QK.monitorRules(market) }),
     onError: error => toast(String((error as Error)?.message || '更新失败'), 'error'),
   })
 
   const remove = useMutation({
-    mutationFn: api.monitorRuleDelete,
+    mutationFn: (id: string) => api.monitorRuleDelete(id, market),
     onSuccess: () => {
       setConfirmDelete(null)
-      qc.invalidateQueries({ queryKey: QK.monitorRules })
+      qc.invalidateQueries({ queryKey: QK.monitorRules(market) })
       toast('点位提醒已删除', 'success')
     },
     onError: error => toast(String((error as Error)?.message || '删除失败'), 'error'),

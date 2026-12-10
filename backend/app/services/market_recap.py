@@ -293,6 +293,8 @@ async def recap_market_stream(
     as_of: date | None = None,
     focus: str = "",
     news: list[dict] | None = None,
+    *,
+    market: str = "cn",
 ) -> AsyncIterator[str]:
     """流式大盘复盘:yield 出每个 NDJSON 事件。
 
@@ -304,7 +306,12 @@ async def recap_market_stream(
         news: 预检索的新闻列表(P1 不传,留 None 走降级说明;P3 由 news_search 注入)。
     """
     # 1. 装配市场总览
-    overview = build_market_overview(repo, quote_service, depth_service, as_of)
+    if market == "cn":
+        overview = build_market_overview(repo, quote_service, depth_service, as_of)
+    else:
+        from app.services.market_overview_builder import build_market_overview_market
+
+        overview = build_market_overview_market(repo, market, as_of)
     as_of_str = overview.get("as_of")
 
     if not as_of_str:
@@ -322,7 +329,8 @@ async def recap_market_stream(
         "as_of": as_of_str,
         "emotion_score": emo.get("score", 50),
         "emotion_label": emo.get("label", "—"),
-        "summary": _recap_summary(overview),
+        "summary": _recap_summary(overview) if market == "cn" else _market_summary(overview),
+        "market": market,
     }, ensure_ascii=False)
 
     # 3+4. 构建 prompt + 流式调用 LLM(整体 try-except,任何异常 yield error,避免前端卡死)
@@ -332,17 +340,25 @@ async def recap_market_stream(
         # 龙虎榜摘要 (fuyao 专有): 拉取失败/未配置 → 空串, 复盘主流程不受影响
         from app.services import dragon_tiger as dragon_tiger_svc
 
-        lhb_ctx = dragon_tiger_svc.build_recap_context(repo.store.data_dir)
+        lhb_ctx = dragon_tiger_svc.build_recap_context(repo.store.data_dir) if market == "cn" else ""
 
         # 盘前风向标摘要 (fuyao 专有): 失败/未配置 → 空串
         from app.services import auction_benchmark as auction_benchmark_svc
 
-        bench_ctx = auction_benchmark_svc.build_recap_context(repo.store.data_dir)
-        user_prompt = _build_user_prompt(overview, news or [], focus, lhb_ctx, bench_ctx)
+        bench_ctx = auction_benchmark_svc.build_recap_context(repo.store.data_dir) if market == "cn" else ""
+        user_prompt = _build_user_prompt(overview, news or [], focus, lhb_ctx, bench_ctx) if market == "cn" else (
+            json.dumps(overview, ensure_ascii=False) + "\n用户关注点：" + focus
+        )
+        system_prompt = effective_system_prompt() if market == "cn" else (
+            "你是港美股市场研究员。根据提供的市场快照生成客观Markdown复盘，"
+            "讨论涨跌家数、60日新高/新低、动量、量能与风险。"
+            "该市场没有A股涨跌停和连板制度，limit_up/limit_down在这里表示新高/新低家数。"
+            "不得编造指数、行业、新闻、财务或实时数据，不输出交易指令。"
+        )
         got_content = False
         async for delta in stream_ai_text(
             [
-                {"role": "system", "content": effective_system_prompt()},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
             temperature=0.5,
@@ -363,6 +379,28 @@ async def recap_market_stream(
         yield json.dumps({"type": "error", "message": "AI 未返回正文(输出被截断), 请重试"}, ensure_ascii=False)
         return
     yield json.dumps({"type": "done"}, ensure_ascii=False)
+
+
+def _market_summary(overview: dict) -> str:
+    from app.markets import get_market
+
+    breadth = overview.get("breadth") or {}
+    trend = overview.get("trend") or {}
+    return (
+        f"{get_market(overview['market']).label} | 上涨{breadth.get('up', 0)} / 下跌{breadth.get('down', 0)}"
+        f" | 60日新高{trend.get('new_high', 0)} / 新低{trend.get('new_low', 0)}"
+    )
+
+
+def market_recap_data(repo, market: str) -> dict:
+    from app.services.market_overview_builder import build_market_overview_market
+
+    overview = build_market_overview_market(repo, market)
+    summary = _market_summary(overview)
+    return {"as_of": overview["as_of"], "market": market, "summary": summary,
+            "content": f"# {summary}\n\n数据日期：{overview['as_of'] or '暂无'}\n\n"
+                       f"市场情绪：{overview['emotion']['label']}（{overview['emotion']['score']}分）\n\n"
+                       "本内容为本地日线数据摘要，不含实时行情或新闻判断。", "overview": overview}
 
 
 async def recap_market_once(

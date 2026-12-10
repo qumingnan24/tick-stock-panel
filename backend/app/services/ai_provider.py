@@ -1039,6 +1039,22 @@ def _codex_missing_auth_hint() -> str:
     )
 
 
+def _codex_custom_provider_failure_hint(detail: str) -> str:
+    """自定义网关路由的模型 404/不支持时, 给出切回「跟随本机 Codex 默认」的指引。"""
+    if not re.search(r"\b404\b|not found|unknown model|no such model|catalog", detail, re.IGNORECASE):
+        return ""
+    config = _read_codex_config()
+    active = _active_codex_provider(config)
+    if not active or active[0] == "openai":
+        return ""
+    default_model = normalize_codex_model(str(config.get("model") or ""))
+    default_hint = f" (本机默认: {default_model})" if default_model else ""
+    return (
+        f"本机 Codex CLI 由 {active[0]} 网关路由模型, 所选模型可能不受该网关支持。"
+        f"请在 AI 设置中选择「跟随本机 Codex 默认」{default_hint}后重试。"
+    )
+
+
 async def _run_codex_cli(
     messages: Sequence[Message],
     *,
@@ -1107,6 +1123,10 @@ async def _run_codex_cli(
             message = f"Codex CLI 调用失败: {detail[-1200:]}"
             if _CODEX_AUTH_FAILURE_RE.search(detail):
                 hint = _codex_missing_auth_hint()
+                if hint:
+                    message = f"{message}\n{hint}"
+            else:
+                hint = _codex_custom_provider_failure_hint(detail)
                 if hint:
                     message = f"{message}\n{hint}"
             raise RuntimeError(message)
@@ -1389,11 +1409,76 @@ def _prepare_codex_home(target: Path, *, model_override: str | None = None) -> N
     auth_file = source / "auth.json"
     if auth_file.exists():
         shutil.copy2(auth_file, target / "auth.json")
+    _copy_codex_model_catalog(source, target)
     _write_compatible_codex_config(target / "config.toml", model_override=model_override)
 
 
 def _codex_home() -> Path:
     return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+
+
+def _copy_codex_model_catalog(source: Path, target: Path) -> None:
+    """复制自定义网关的模型目录到隔离 CODEX_HOME (相对路径按原 CODEX_HOME 解析)。
+
+    magpie 等网关用 model_catalog_json 声明模型列表, 隔离目录缺了它 CLI 无法
+    校验/路由目录内模型名; 复制后 _write_compatible_codex_config 再写回同名键。
+    """
+    catalog_name = _read_codex_config().get("model_catalog_json")
+    if not isinstance(catalog_name, str) or not catalog_name:
+        return
+    catalog_path = Path(catalog_name)
+    if not catalog_path.is_absolute():
+        catalog_path = source / catalog_path
+    try:
+        if catalog_path.is_file():
+            shutil.copy2(catalog_path, target / catalog_path.name)
+    except OSError:
+        pass
+
+
+def _codex_model_catalog_ids(config: dict) -> set[str] | None:
+    """自定义网关模型目录 (model_catalog_json) 中的模型 id 集合; 目录缺失返回 None。"""
+    catalog_name = config.get("model_catalog_json")
+    if not isinstance(catalog_name, str) or not catalog_name:
+        return None
+    catalog_path = Path(catalog_name)
+    if not catalog_path.is_absolute():
+        catalog_path = _codex_home() / catalog_path
+    try:
+        raw = json.loads(catalog_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if isinstance(raw, dict):
+        raw = raw.get("models", [])
+    if not isinstance(raw, list):
+        return None
+    ids: set[str] = set()
+    for item in raw:
+        if isinstance(item, dict):
+            slug = item.get("slug")
+            if isinstance(slug, str) and slug:
+                ids.add(slug)
+    return ids
+
+
+def _check_custom_provider_model(config: dict, provider_name: str, model: str) -> None:
+    """自定义网关 (如 magpie) 路由下, 所选模型必须在其模型目录中, 否则快速失败。
+
+    慢路径实测: 目录外的官方模型名被网关 404, CLI 重连 5 次后 exit 1, 用户只能
+    看到冗长的上游报错。这里在有目录可查时提前拦截并给出可直接操作的指引。
+    """
+    if provider_name == "openai":
+        return
+    ids = _codex_model_catalog_ids(config)
+    if ids is None or model in ids:
+        return
+    default_model = normalize_codex_model(str(config.get("model") or ""))
+    default_hint = f" (本机默认: {default_model})" if default_model else ""
+    raise ValueError(
+        f"本机 Codex CLI 由 {provider_name} 网关路由模型, 所选模型 {model} 不在其模型目录。"
+        f"请在 AI 设置中选择「跟随本机 Codex 默认」{default_hint}, "
+        "或先为该网关配置对应账号后重试。"
+    )
 
 
 def _write_compatible_codex_config(path: Path, *, model_override: str | None = None) -> None:
@@ -1411,6 +1496,8 @@ def _write_compatible_codex_config(path: Path, *, model_override: str | None = N
     model = (current_ai_model() if model_override is None else model_override) or normalize_codex_model(
         str(config.get("model") or "")
     )
+    if active_provider and model:
+        _check_custom_provider_model(config, active_provider[0], model)
     if model:
         lines.append(_toml_string("model", model))
 
@@ -1422,6 +1509,13 @@ def _write_compatible_codex_config(path: Path, *, model_override: str | None = N
 
     lines.append(_toml_string("approval_policy", "never"))
     lines.append(_toml_string("sandbox_mode", "read-only"))
+
+    catalog_name = config.get("model_catalog_json")
+    if (
+        isinstance(catalog_name, str) and catalog_name
+        and (path.parent / Path(catalog_name).name).exists()
+    ):
+        lines.append(_toml_string("model_catalog_json", Path(catalog_name).name))
 
     if active_provider:
         provider_name, provider = active_provider
@@ -1435,6 +1529,16 @@ def _write_compatible_codex_config(path: Path, *, model_override: str | None = N
             value = provider.get(key)
             if isinstance(value, bool):
                 lines.append(f"{key} = {'true' if value else 'false'}")
+        http_headers = provider.get("http_headers")
+        if isinstance(http_headers, dict) and all(
+            isinstance(header_key, str) and isinstance(header_value, str)
+            for header_key, header_value in http_headers.items()
+        ):
+            inline = ", ".join(
+                f"{_toml_key(header_key)} = {_toml_quote(header_value)}"
+                for header_key, header_value in http_headers.items()
+            )
+            lines.append(f"http_headers = {{ {inline} }}")
 
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -1489,8 +1593,12 @@ def _read_codex_config_lenient(path: Path) -> dict:
 
 
 def _toml_string(key: str, value: str) -> str:
+    return f"{key} = {_toml_quote(value)}"
+
+
+def _toml_quote(value: str) -> str:
     escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-    return f'{key} = "{escaped}"'
+    return f'"{escaped}"'
 
 
 def _toml_key(value: str) -> str:

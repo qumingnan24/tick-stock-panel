@@ -13,6 +13,8 @@ export const STAGE_LABELS: Record<string, string> = {
   sync_daily: '同步日 K',
   sync_adj: '同步除权因子',
   compute_enriched: '计算技术指标',
+  sync_forward: '同步前复权日K',
+  validate_daily: '校验原价日K',
   sync_minute: '同步分钟 K',
   extend_history: '扩展日K历史',
   extend_minute: '扩展分钟K历史',
@@ -69,6 +71,8 @@ export function ActiveJobCard({ job }: { job: PipelineJob }) {
   const meta = statusMap[job.status]
   const Icon = meta.icon
   const isDone = job.status === 'succeeded' || job.status === 'failed'
+  const partialMarketSync = job.status === 'succeeded' && (job.result?.missing_symbols ?? 0) > 0
+  const label = partialMarketSync ? '部分完成' : meta.label
   const stageLabel = isDone ? meta.label : (STAGE_LABELS[job.stage] ?? job.stage)
 
   return (
@@ -78,7 +82,7 @@ export function ActiveJobCard({ job }: { job: PipelineJob }) {
           <Icon className={`h-5 w-5 ${meta.color} ${meta.spinning ? 'animate-spin' : ''}`} />
           <div>
             <div className="text-sm font-medium text-foreground">
-              {meta.label}{!isDone && ` · ${stageLabel}`}
+              {label}{!isDone && ` · ${stageLabel}`}
             </div>
             <div className="text-xs text-secondary font-mono mt-0.5">
               {job.id} · {job.duration_s != null ? formatDuration(job.duration_s) : '进行中'}
@@ -118,6 +122,11 @@ export function ActiveJobCard({ job }: { job: PipelineJob }) {
           stage && skipped.has(stage) ? '跳过' : v
         // 按结果里实际存在的字段渲染: 独立除权因子同步没有日K/分钟K字段, 不显示 "0 天"
         const pills: { label: string; value: string }[] = []
+        if (job.result.market) pills.push({ label: '市场', value: job.result.market === 'hk' ? '港股' : '美股' })
+        if (job.result.received_symbols != null && job.result.universe != null) pills.push({ label: '有效覆盖', value: `${job.result.received_symbols}/${job.result.universe}只` })
+        if (job.result.daily_rows != null) pills.push({ label: '原价日K', value: `${job.result.daily_rows} 行` })
+        if (job.result.enriched_rows != null) pills.push({ label: '指标日K', value: `${job.result.enriched_rows} 行` })
+        if ((job.result.rejected_symbols ?? 0) > 0) pills.push({ label: '异常隔离', value: `${job.result.rejected_symbols}只 / ${job.result.rejected_rows ?? 0}行` })
         if (job.result.universe_size != null) pills.push({ label: '标的池', value: String(job.result.universe_size) })
         if (job.result.daily_days != null) pills.push({ label: '日 K', value: cell(null, `${job.result.daily_days} 天`) })
         if (job.result.adj_factor_symbols != null) pills.push({ label: '除权因子', value: cell('sync_adj', `${job.result.adj_factor_symbols} 只`) })
@@ -138,6 +147,11 @@ export function ActiveJobCard({ job }: { job: PipelineJob }) {
           </div>
         )
       })()}
+      {!!job.result?.warnings?.length && (
+        <div role="alert" className="mt-3 space-y-1 rounded-btn border border-warning/40 bg-warning/5 px-3 py-2 text-xs text-warning">
+          {job.result.warnings.map((warning, index) => <div key={index}>{warning}</div>)}
+        </div>
+      )}
       {job.status === 'failed' && job.error && (
         <div className="mt-3 rounded-btn border border-danger/40 bg-danger/5 px-3 py-2 text-xs text-danger">
           {job.error}

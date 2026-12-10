@@ -244,6 +244,7 @@ class BacktestEngine:
 
     def __init__(self, repo: KlineRepository, *, snapshot: SnapshotDailySource | None = None) -> None:
         self.repo = repo
+        self.market = "cn"
         self.snapshot = snapshot
         self._cache = PanelCache()
         self._evidence = None
@@ -252,6 +253,10 @@ class BacktestEngine:
     # ── 数据加载 ──────────────────────────────────────
 
     def data_generation(self, asset_type: str = "stock") -> str | None:
+        if self.market != "cn":
+            from app.enriched_generation import get_enriched_generation
+
+            return get_enriched_generation(self.repo.store.data_dir, f"{asset_type}_{self.market}")
         from app.services.daily_health import assert_usable
 
         root = getattr(getattr(self.repo, "store", None), "data_dir", None)
@@ -297,6 +302,8 @@ class BacktestEngine:
             )
 
     def _range_cache_generation(self, asset_type: str, end: date, expected: str | None) -> str | None:
+        if self.market != "cn":
+            return f"{self.market}:{expected}"
         loader = getattr(self.repo, "get_enriched_generation_snapshot", None)
         if not callable(loader) or expected is None:
             return expected
@@ -403,7 +410,8 @@ class BacktestEngine:
             self.repo.store.data_dir if self.repo is not None else None,
         ) if fundamental_names else None
         instruments = (
-            self.repo.get_instruments_asset(asset_type)
+            (self.repo.get_instruments_asset(asset_type) if self.market == "cn"
+             else self.repo.get_instruments_asset(asset_type, self.market))
             if self.repo is not None
             else pl.DataFrame()
         )
@@ -517,8 +525,9 @@ class BacktestEngine:
             raise ValueError("direct market matrix loading requires matrix_native backend")
         from app.repository import enriched_dirname
 
-        parquet_root = self.repo.store.data_dir / enriched_dirname(asset_type)
-        instruments = self.repo.get_instruments_asset(asset_type)
+        parquet_root = self.repo.store.data_dir / enriched_dirname(asset_type, self.market)
+        instruments = (self.repo.get_instruments_asset(asset_type) if self.market == "cn"
+                       else self.repo.get_instruments_asset(asset_type, self.market))
         if self._evidence is not None:
             self._evidence.record_frame("instruments", instruments)
         field_columns = (
@@ -552,7 +561,7 @@ class BacktestEngine:
             return self._attach_market_fields(market, feature_plan, ext_wanted)
 
         cache_root = (
-            self.repo.store.data_dir / ".backtest_matrix_cache"
+            self.repo.store.data_dir / (".backtest_matrix_cache" if self.market == "cn" else f".backtest_matrix_cache_{self.market}")
             if settings.backtest_matrix_disk_cache_enabled
             else None
         )
@@ -661,7 +670,7 @@ class BacktestEngine:
 
         # 近期区间优先复用 repository 的预计算 enriched 历史缓存 (仅 stock: 该缓存为股票专用)。
         try:
-            if columns is None and asset_type == "stock" and self.repo is not None and hasattr(self.repo, "get_enriched_range"):
+            if columns is None and asset_type == "stock" and self.market == "cn" and self.repo is not None and hasattr(self.repo, "get_enriched_range"):
                 cached = self.repo.get_enriched_range(start, end, symbols=symbols, columns=columns)
                 if cached is not None and not cached.is_empty():
                     elapsed = (time.perf_counter() - t0) * 1000
@@ -671,7 +680,7 @@ class BacktestEngine:
             logger.debug("backtest load panel cache miss: %s", e)
 
         from app.repository import enriched_dirname
-        enriched_glob = parquet_glob(self.repo.store.data_dir / enriched_dirname(asset_type))
+        enriched_glob = parquet_glob(self.repo.store.data_dir / enriched_dirname(asset_type, self.market))
 
         try:
             lf = scan_enriched_parquet(enriched_glob)

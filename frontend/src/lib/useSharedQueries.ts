@@ -24,10 +24,10 @@ export function useCapabilities() {
  * 判定 (usable), 路由到可用插件时同样可用。路由偏好 / 档位探测 / 插件装卸
  * 变化时由设置页失效, 各页共享同一缓存自动刷新。
  */
-export function useCapabilityMatrix() {
+export function useCapabilityMatrix(market = 'cn') {
   return useQuery({
-    queryKey: QK.capabilityMatrix,
-    queryFn: api.capabilityMatrix,
+    queryKey: market === 'cn' ? QK.capabilityMatrix : QK.capabilityMatrixMarket(market),
+    queryFn: () => market === 'cn' ? api.capabilityMatrix() : api.marketCapabilityMatrix(market),
     // 矩阵仅在路由偏好/插件装卸时变化 (设置页会失效): 5 分钟新鲜度减少切页重拉
     staleTime: 5 * 60_000,
   })
@@ -69,10 +69,10 @@ export function usePreferences() {
  * 只应在全局唯一挂载处 (Layout) 传 poll=true, 避免多页面重复轮询;
  * 其他调用方共享同一 queryKey 缓存, 无需自行轮询。
  */
-export function useQuoteStatus(opts?: { enabled?: boolean; poll?: boolean }) {
+export function useQuoteStatus(opts?: { enabled?: boolean; poll?: boolean; market?: string }) {
   return useQuery({
-    queryKey: QK.quoteStatus,
-    queryFn: api.quoteStatus,
+    queryKey: QK.quoteStatusMarket(opts?.market ?? 'cn'),
+    queryFn: () => api.quoteStatus(opts?.market ?? 'cn'),
     enabled: opts?.enabled ?? true,
     refetchInterval: opts?.poll ? 60_000 : false,
   })

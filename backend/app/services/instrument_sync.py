@@ -34,6 +34,9 @@ def _flatten_instruments(items: list[dict], *, current_limits: bool = True) -> l
             "region": item.get("region"),
             "type": item.get("type"),
         }
+        from app.markets import market_of
+
+        row["market"] = market_of(str(row.get("symbol") or ""))
         ext = item.get("ext") or {}
         row["listing_date"] = ext.get("listing_date")
         row["total_shares"] = ext.get("total_shares")
@@ -45,7 +48,7 @@ def _flatten_instruments(items: list[dict], *, current_limits: bool = True) -> l
     return rows
 
 
-def _fetch_instruments_via_provider() -> list[dict] | None:
+def _fetch_instruments_via_provider(provider_name: str | None = None) -> list[dict] | None:
     """若当前日K数据源不是 tickflow 且该 provider 提供 get_instruments, 用它拉标的维表。
 
     返回 flatten 行列表; 未命中(仍应走 tickflow)时返回 None。
@@ -53,7 +56,7 @@ def _fetch_instruments_via_provider() -> list[dict] | None:
     """
     from app.services import preferences
 
-    provider_name = preferences.get_daily_data_provider()
+    provider_name = provider_name or preferences.get_daily_data_provider()
     if provider_name == "tickflow":
         return None
     from app.data_providers import custom as custom_sources
@@ -64,28 +67,35 @@ def _fetch_instruments_via_provider() -> list[dict] | None:
     if not hasattr(provider, "get_instruments"):
         return None
     try:
-        items = provider.get_instruments("stock") or []
+        items = provider.get_instruments("stock")
     except Exception as e:  # noqa: BLE001
         logger.warning("provider %s get_instruments 失败: %s", provider_name, e)
         return None
-    rows = _flatten_instruments(items)
+    if isinstance(items, pl.DataFrame):
+        items = items.to_dicts()
+    rows = _flatten_instruments(items or [])
     logger.info("instruments via %s: %d stocks", provider_name, len(rows))
     return rows
 
 
-def sync_instruments(data_dir: Path) -> int:
+def sync_instruments(data_dir: Path, markets: list[str] | None = None, provider_name: str | None = None) -> int:
     """全量同步标的维表 → data/instruments/instruments.parquet。
 
     返回写入的行数。
     """
-    all_rows = _fetch_instruments_via_provider()
+    from app.markets import get_market, market_of
+
+    markets = markets or ["cn"]
+    for market in markets:
+        get_market(market)
+    all_rows = _fetch_instruments_via_provider(provider_name) if provider_name else _fetch_instruments_via_provider()
     if all_rows is None:
         # 未命中非 tickflow provider → 走 tickflow 直连
         tf = get_client()
         # 免费接口的限价来自历史行情，不能盖上同步日期当作当日权威价。
         current_limits = tf_client.current_mode() == "api_key"
         all_rows = []
-        for ex in _EXCHANGES:
+        for ex in [exchange for market in markets for exchange in get_market(market).exchanges]:
             try:
                 items = tf.exchanges.get_instruments(ex, instrument_type="stock")
                 if items:
@@ -96,12 +106,25 @@ def sync_instruments(data_dir: Path) -> int:
 
     if not all_rows:
         return 0
+    all_rows = [row for row in all_rows if market_of(str(row.get("symbol") or "")) in markets]
+    if not all_rows:
+        raise RuntimeError("当前日K数据源的标的维表未覆盖所选市场")
 
     df = pl.DataFrame(all_rows)
     df = _preserve_instrument_fields(df, data_dir)
     df = df.with_columns(pl.lit(cn_today()).alias("as_of"))
 
     out = data_dir / "instruments" / "instruments.parquet"
+    if out.exists():
+        existing = pl.read_parquet(out, glob=False)
+        if not existing.is_empty() and "symbol" in existing.columns:
+            existing_market = (
+                pl.when(pl.col("symbol").str.to_uppercase().str.ends_with(".HK")).then(pl.lit("hk"))
+                .when(pl.col("symbol").str.to_uppercase().str.ends_with(".US")).then(pl.lit("us"))
+                .otherwise(pl.lit("cn"))
+            )
+            other = existing.filter(~existing_market.is_in(markets))
+            df = pl.concat([other, df], how="diagonal_relaxed")
     out.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_parquet(df, out)
 

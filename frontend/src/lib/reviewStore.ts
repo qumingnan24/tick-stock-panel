@@ -22,6 +22,7 @@ export interface ReviewMeta {
 }
 
 export interface ReviewState {
+  market?: string
   phase: ReviewPhase
   content: string
   error: string
@@ -76,12 +77,13 @@ export async function startReviewGeneration(
   asOf: string | undefined,
   focus: string,
   onDone?: (fullContent: string, meta: ReviewMeta | null) => void,
+  market = 'cn',
 ): Promise<void> {
   // 已在生成中,不重复启动
   if (isReviewGenerating()) return
 
   generatingSource = 'manual'
-  state = { phase: 'loading', content: '', error: '', meta: null, focus }
+  state = { phase: 'loading', content: '', error: '', meta: null, focus, market }
   notify()
 
   abortCtrl = new AbortController()
@@ -93,7 +95,7 @@ export async function startReviewGeneration(
   let doneMeta: ReviewMeta | null = null
 
   try {
-    for await (const evt of api.reviewStream(asOf, focus)) {
+    for await (const evt of api.reviewStream(asOf, focus, market, signal)) {
       if (signal.aborted) break
       if (evt.type === 'meta') {
         doneMeta = evt
@@ -129,8 +131,10 @@ export async function startReviewGeneration(
       notify()
     }
   } finally {
-    abortCtrl = null
-    generatingSource = null
+    if (abortCtrl?.signal === signal) {
+      abortCtrl = null
+      generatingSource = null
+    }
   }
 }
 

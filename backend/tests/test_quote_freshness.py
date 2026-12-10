@@ -72,6 +72,57 @@ def test_old_timestamp_is_not_hidden_by_current_partition_date(context):
     assert context.describe({**old, "date": date(2026, 11, 6)})["state"] == "stale"
 
 
+def _foreign_row(symbol="SNDK.US", day="2026-11-06", time="15:30:00"):
+    stamp = int(datetime.fromisoformat(f"{day}T{time}").replace(tzinfo=CN_TZ).timestamp() * 1000)
+    return {"symbol": symbol, "date": day, "close": 100., "quote_ts": stamp}
+
+
+def test_us_preopen_keeps_last_friday_close_as_historical():
+    from app.services.quote_freshness import QuoteFreshness
+
+    monday_beijing = datetime(2026, 11, 9, 10, 0, tzinfo=CN_TZ)
+    freshness = QuoteFreshness(now=monday_beijing, trading=True)
+    assert freshness.describe(_foreign_row())["state"] == "historical"
+    assert freshness.describe(_foreign_row(day="2026-11-05"))["state"] == "stale"
+
+
+def test_us_close_timestamp_is_attributed_to_new_york_date():
+    from app.services.quote_freshness import QuoteFreshness
+
+    ny_close = datetime(2026, 11, 7, 4, 59, tzinfo=CN_TZ)
+    row = _foreign_row()
+    row["quote_ts"] = int(ny_close.timestamp() * 1000)
+    monday_beijing = datetime(2026, 11, 9, 10, 0, tzinfo=CN_TZ)
+    status = QuoteFreshness(now=monday_beijing).describe(row)
+    assert status["state"] == "historical"
+    assert status["data_date"] == "2026-11-06"
+
+
+def test_us_session_live_and_stale():
+    from app.services.quote_freshness import QuoteFreshness
+
+    live_now = datetime(2026, 11, 9, 23, 0, tzinfo=CN_TZ)
+    live_row = _foreign_row(day="2026-11-09", time="22:59:00")
+    assert QuoteFreshness(now=live_now, trading=True).describe(live_row)["state"] == "live"
+    stale_row = _foreign_row(day="2026-11-06")
+    assert QuoteFreshness(now=live_now, trading=True).describe(stale_row)["state"] == "stale"
+    after_close = datetime(2026, 11, 10, 8, 0, tzinfo=CN_TZ)
+    assert QuoteFreshness(now=after_close, trading=True).describe(stale_row)["state"] == "stale"
+
+
+def test_hk_preopen_and_lunch_use_hong_kong_session():
+    from app.services.quote_freshness import QuoteFreshness
+
+    preopen = QuoteFreshness(now=datetime(2026, 11, 9, 9, 0, tzinfo=CN_TZ), trading=True)
+    assert preopen.describe(_foreign_row(symbol="00700.HK"))["state"] == "historical"
+    live_now = datetime(2026, 11, 9, 10, 0, tzinfo=CN_TZ)
+    live_row = _foreign_row(symbol="00700.HK", day="2026-11-09", time="09:59:30")
+    assert QuoteFreshness(now=live_now, trading=True).describe(live_row)["state"] == "live"
+    lunch = QuoteFreshness(now=datetime(2026, 11, 9, 12, 20, tzinfo=CN_TZ), trading=True)
+    assert lunch.describe(_foreign_row(symbol="00700.HK", day="2026-11-09", time="12:00:00"))["state"] == "historical"
+    assert lunch.describe(_foreign_row(symbol="00700.HK", day="2026-11-09", time="11:30:00"))["state"] == "delayed"
+
+
 @pytest.mark.parametrize("asset,symbol", [("stock", "600519.SH"), ("etf", "159558.SZ"), ("index", "000985.SH")])
 def test_restarted_cache_preserves_each_asset_quote_timestamp(tmp_path, asset, symbol):
     import polars as pl

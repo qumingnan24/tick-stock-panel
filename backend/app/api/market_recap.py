@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 from datetime import date as date_cls
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
@@ -30,6 +31,7 @@ router = APIRouter(prefix="/api/market-recap", tags=["market-recap"])
 
 class AnalyzeRequest(BaseModel):
     """AI 大盘复盘请求。"""
+    market: Literal["cn", "hk", "us"] = "cn"
     as_of: str | None = None  # 可选:复盘日期(YYYY-MM-DD),缺省取最新有数据日
     focus: str = ""           # 可选:用户追加的复盘关注点
 
@@ -102,7 +104,7 @@ async def analyze_market(request: Request, req: AnalyzeRequest):
 
     async def stream_gen():
         async for chunk in with_heartbeat(
-            recap_market_stream(repo, quote_service, depth_service, as_of, req.focus),
+            recap_market_stream(repo, quote_service, depth_service, as_of, req.focus, market=req.market),
         ):
             yield chunk + "\n"
 
@@ -119,6 +121,7 @@ async def analyze_market(request: Request, req: AnalyzeRequest):
 
 class SaveReportRequest(BaseModel):
     """保存一条 AI 大盘复盘报告。"""
+    market: Literal["cn", "hk", "us"] = "cn"
     as_of: str
     focus: str = ""
     content: str
@@ -129,15 +132,16 @@ class SaveReportRequest(BaseModel):
 
 
 @router.get("/reports")
-def list_reports(request: Request):
+def list_reports(request: Request, market: Literal["cn", "hk", "us"] = "cn"):
     """获取全部历史复盘(按时间降序,后端已裁剪到上限)。"""
-    return {"reports": market_recap_reports.list_reports()}
+    return {"reports": market_recap_reports.list_reports(market)}
 
 
 @router.post("/reports")
 def save_report(request: Request, req: SaveReportRequest):
     """保存一条复盘报告。req.push=True 或 review_push_mode=auto 时才推送到外部渠道。"""
     report = market_recap_reports.save_report({
+        "market": req.market,
         "as_of": req.as_of,
         "focus": req.focus,
         "content": req.content,
@@ -161,3 +165,8 @@ def delete_report(request: Request, report_id: str):
     """删除一条复盘报告。"""
     ok = market_recap_reports.delete_report(report_id)
     return {"ok": ok}
+@router.get("/market-data")
+def get_market_recap_data(request: Request, market: Literal["hk", "us"]):
+    from app.services.market_recap import market_recap_data
+
+    return market_recap_data(request.app.state.repo, market)

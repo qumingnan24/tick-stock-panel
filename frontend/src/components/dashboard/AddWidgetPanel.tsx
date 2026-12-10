@@ -11,16 +11,19 @@ import { createPortal } from 'react-dom'
 import { Plus } from 'lucide-react'
 import { cn } from '@/lib/cn'
 import { sanitizeExtUrl, type WidgetType } from './layout'
-import { WIDGET_DEFS } from './registry'
+import { WIDGET_DEFS, widgetLabel } from './registry'
+import type { Market } from '@/lib/market'
 
 const PANEL_W = 288 // w-72
 
 export function AddWidgetPanel({
   placedTypes,
   onAdd,
+  market = 'cn',
 }: {
   placedTypes: Set<WidgetType>
   onAdd: (t: WidgetType, props?: Record<string, string>) => void
+  market?: Market
 }) {
   const [open, setOpen] = useState(false)
   const [title, setTitle] = useState('')
@@ -123,7 +126,7 @@ export function AddWidgetPanel({
                   title={placed ? '已在布局中' : undefined}
                 >
                   <d.icon className="h-3.5 w-3.5 shrink-0 text-accent" />
-                  <span className="flex-1 truncate">{d.label}</span>
+                  <span className="flex-1 truncate">{widgetLabel(d.id, market)}</span>
                   {placed && <span className="text-[9px]">已添加</span>}
                 </button>
               )

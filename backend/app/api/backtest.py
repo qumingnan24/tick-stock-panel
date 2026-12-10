@@ -362,6 +362,7 @@ class StrategyBacktestRequest(BaseModel):
     fees_pct: float = 0.0002
     commission_pct: float | None = None
     stamp_tax_pct: float | None = None
+    market: Literal["cn", "hk", "us"] = "cn"
     slippage_bps: float = 5.0
     max_positions: int = 10
     max_exposure_pct: float = 1.0
@@ -379,6 +380,13 @@ class StrategyBacktestRequest(BaseModel):
     snapshot: DailySnapshotRef | None = None
     entry_filters: EntryFilters | None = None
     filter_data_version: Digest | None = None
+
+
+def _market_default_fees(market: str) -> tuple[float, bool]:
+    from app.markets import get_market
+
+    meta = get_market(market if market in ("cn", "hk", "us") else "cn")
+    return meta.stamp_tax, meta.stamp_tax_double_sided
 
 
 def _guard_minute_strategy_backtest(
@@ -452,7 +460,9 @@ def strategy_run(req: StrategyBacktestRequest, request: Request):
         exit_fill=req.exit_fill,
         fees_pct=req.fees_pct,
         commission_pct=req.commission_pct,
-        stamp_tax_pct=req.stamp_tax_pct,
+        stamp_tax_pct=req.stamp_tax_pct if req.stamp_tax_pct is not None else _market_default_fees(req.market)[0],
+        stamp_tax_double_sided=_market_default_fees(req.market)[1],
+        market=req.market,
         slippage_bps=req.slippage_bps,
         max_positions=req.max_positions,
         max_exposure_pct=req.max_exposure_pct,
@@ -669,8 +679,11 @@ def _make_job_key(
     entry_filters: str | None = None,
     filter_data_version: str | None = None,
     request_id: str | None = None,
+    market: str = "cn",
 ) -> str:
     raw = f"{strategy_id}|{symbols}|{start}|{end}|{matching}|{entry_fill}|{exit_fill}|{fees_pct}|{slippage_bps}|{max_positions}|{max_exposure_pct}|{initial_capital}|{position_sizing}|{params}|{overrides}|{mode}|{holding_days}|{commission_pct}|{stamp_tax_pct}|{asset_type}|{minute_fill}|{regime_filter}|{position_policy}|{position_policy_params}|force={force}"
+    if market != "cn":
+        raw += f"|market={market}"
     if price_basis != "qfq":
         raw += f"|price_basis={price_basis}"
     if snapshot:
@@ -713,6 +726,7 @@ async def strategy_stream(
     entry_filters: str | None = None,
     filter_data_version: Digest | None = None,
     request_id: Annotated[str | None, Query(pattern=r"^[a-zA-Z0-9_-]{1,80}$")] = None,
+    market: Literal["cn", "hk", "us"] = "cn",
 ):
     """SSE 流式策略回测: 实时推送进度, 完成后推送结果, 支持重连 (刷新/切页后恢复)。
 
@@ -777,6 +791,7 @@ async def strategy_stream(
         entry_filters=entry_filters,
         filter_data_version=filter_data_version,
         request_id=request_id,
+        market=market,
     )
 
     _cleanup_stale_jobs()
@@ -830,7 +845,9 @@ async def strategy_stream(
                 exit_fill=exit_fill,
                 fees_pct=fees_pct,
                 commission_pct=commission_pct,
-                stamp_tax_pct=stamp_tax_pct,
+                stamp_tax_pct=stamp_tax_pct if stamp_tax_pct is not None else _market_default_fees(market)[0],
+                stamp_tax_double_sided=_market_default_fees(market)[1],
+                market=market,
                 slippage_bps=slippage_bps,
                 max_positions=int(max_positions),
                 max_exposure_pct=float(max_exposure_pct),
@@ -969,6 +986,7 @@ async def strategy_cancel(request: Request):
         entry_filters=_get("entry_filters") or None,
         filter_data_version=_get("filter_data_version") or None,
         request_id=_get("request_id") or None,
+        market=_get("market", "cn"),
     )
     # 持锁读任务表: 与 _cleanup_stale_jobs 的 pop、stream 的写入互斥
     with _jobs_lock:

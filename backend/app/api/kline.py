@@ -16,7 +16,6 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 
 from app.data_providers.base import ProviderRequestError
 from app.db_safe import is_valid_ext_ident
-from app.indicators.pipeline import compute_enriched_single
 from app.market_time import cn_now, cn_today, in_continuous_session
 from app.parquet import parquet_glob
 from app.price_limits import (
@@ -231,6 +230,7 @@ def search_instruments(
     q: str = Query("", min_length=0, max_length=50, description="搜索关键词"),
     limit: int = Query(20, ge=1, le=50),
     asset_types: str = Query("stock", description="逗号分隔的资产类型: stock,etf"),
+    market: str = Query("cn", pattern="^(cn|hk|us)$"),
 ):
     """模糊搜索标的 (代码 / 名称)。从内存 instruments 缓存中查。
 
@@ -246,7 +246,7 @@ def search_instruments(
     types = [t.strip() for t in asset_types.split(",") if t.strip()]
     parts: list[pl.DataFrame] = []
     for t in types:
-        df_t = repo.get_instruments_asset(t)
+        df_t = repo.get_instruments_asset(t, market=market)
         if df_t.is_empty() or "symbol" not in df_t.columns:
             continue
         # dtype 全部归一到 Utf8: 股票/ETF 两份缓存来源不同 (ETF 含 legacy 合并), 防 concat SchemaError

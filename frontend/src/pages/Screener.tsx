@@ -11,6 +11,7 @@ import { toast } from '@/components/Toast'
 import { useDataStatus, usePreferences, useCapabilities, useQuoteStatus } from '@/lib/useSharedQueries'
 import { useWatchlistBatchAdd } from '@/lib/useSharedMutations'
 import { QK } from '@/lib/queryKeys'
+import { useMarket } from '@/lib/market'
 import { pendingStrategyIds, pollingInterval, useDocumentVisible } from '@/lib/refreshPolicy'
 import { useQuoteStreamStatus } from '@/lib/useQuoteStream'
 import { storage } from '@/lib/storage'
@@ -63,6 +64,12 @@ import {
 const SHOW_STRATEGY_STORE = false
 
 export function Screener() {
+  const { market } = useMarket()
+  return <ScreenerMarket key={market} />
+}
+
+function ScreenerMarket() {
+  const { market } = useMarket()
   const [assetType, setAssetType] = useState<'stock' | 'etf'>('stock')
   // 周期显示筛选: 全部 / 日线 / 分钟 — 只过滤卡片显示, 不影响池和执行;
   // 执行按每个策略自己声明的 timeframes 路由 (日线走盘后缓存, 分钟走本地分钟K分区)
@@ -70,6 +77,13 @@ export function Screener() {
   const [activeStrategy, setActiveStrategy] = useState<string | null>(null)
   const [result, setResult] = useState<ScreenerResult | null>(null)
   const [asOf, setAsOf] = useState<string>('')
+  useEffect(() => {
+    setAsOf('')
+    setResult(null)
+    setActiveStrategy(null)
+    setAssetType('stock')
+    setTfFilter(market === 'cn' ? 'all' : '1d')
+  }, [market])
   const selectedDateRef = useRef(asOf)
   selectedDateRef.current = asOf
   const [batchMsg, setBatchMsg] = useState<string>('')
@@ -211,8 +225,8 @@ export function Screener() {
 
   // 统一列表: 不按周期过滤, 日线+分钟策略合并返回, 分钟策略带 timeframes 标识
   const strategies = useQuery({
-    queryKey: [...QK.screenerStrategies('all'), 'all'],
-    queryFn: () => api.screenerStrategies(undefined, 'all'),
+    queryKey: [...QK.screenerStrategies('all'), 'all', market],
+    queryFn: () => api.screenerStrategies(undefined, 'all', market),
     staleTime: 60_000,  // 策略池清单慢变 (与 Paper 同款), 减少切页重拉
   })
 
@@ -238,31 +252,31 @@ export function Screener() {
     documentVisible,
   )
   const summaryQuery = useQuery({
-    queryKey: pendingRun?.taskId ? [...QK.screenerCachedSummary, pendingRun.taskId] : QK.screenerCachedSummary,
-    queryFn: () => api.screenerCachedSummary(pendingRun?.taskId),
-    placeholderData: previous => previous,
+    queryKey: QK.screenerCachedSummaryMarket(market, pendingRun?.taskId),
+    queryFn: () => api.screenerCachedSummary(pendingRun?.taskId, ...(market === 'cn' ? [] as const : [market] as const)),
+    placeholderData: (previous, previousQuery) => previousQuery?.queryKey[2] === market ? previous : undefined,
     enabled: assetType === 'stock',
     refetchInterval: pendingRun ? pollingInterval(2000, false, documentVisible) : false,
   })
 
   const fullCachedQuery = useQuery({
-    queryKey: QK.screenerCached(asOf, extColumnsParam, includeCandleEvents),
-    queryFn: () => api.screenerCached(extColumnsParam || undefined, includeCandleEvents),
+    queryKey: QK.screenerCached(asOf, extColumnsParam, includeCandleEvents, market),
+    queryFn: () => api.screenerCached(extColumnsParam || undefined, includeCandleEvents, ...(market === 'cn' ? [] as const : [market] as const)),
     enabled: assetType === 'stock' && tfFilter !== '1m' && showAll,
-    placeholderData: (prev, prevQuery) => prevQuery?.queryKey[2] === asOf ? prev : undefined,
+    placeholderData: (prev, prevQuery) => prevQuery?.queryKey[2] === asOf && prevQuery.queryKey.at(-1) === market ? prev : undefined,
     refetchInterval: resultPollInterval,
   })
 
   const singleCachedQuery = useQuery({
-    queryKey: QK.screenerCachedResult(activeStrategy ?? '', asOf, extColumnsParam, includeCandleEvents),
-    queryFn: () => api.screenerCachedResult(activeStrategy!, extColumnsParam || undefined, includeCandleEvents),
+    queryKey: QK.screenerCachedResult(activeStrategy ?? '', asOf, extColumnsParam, includeCandleEvents, market),
+    queryFn: () => api.screenerCachedResult(activeStrategy!, extColumnsParam || undefined, includeCandleEvents, ...(market === 'cn' ? [] as const : [market] as const)),
     enabled: assetType === 'stock'
       && activeStrategyTimeframe === '1d'
       && !showAll
       && !!activeStrategy
       && summaryQuery.data?.results[activeStrategy]?.as_of === asOf,
     placeholderData: (prev, prevQuery) =>
-      prevQuery?.queryKey[2] === (activeStrategy ?? '') && prevQuery?.queryKey[3] === asOf ? prev : undefined,
+      prevQuery?.queryKey[2] === (activeStrategy ?? '') && prevQuery?.queryKey[3] === asOf && prevQuery.queryKey.at(-1) === market ? prev : undefined,
     refetchInterval: resultPollInterval,
   })
 
@@ -362,8 +376,8 @@ export function Screener() {
     if (strategies.isError) return        // 拉取失败: 不 prune
     if (!strategies.isSuccess) return     // 加载中: 不 prune
     if (allStrategyIds.size === 0) return  // 空列表: 不 prune
-    prune(allStrategyIds)
-  }, [allStrategyIds, prune, strategies.isError, strategies.isSuccess])
+    if (market === 'cn') prune(allStrategyIds)
+  }, [allStrategyIds, prune, strategies.isError, strategies.isSuccess, market])
 
   // 去内置化一次性迁移提示: 后端启动时自动种入原内置策略/默认信号/归档失效策略,
   // 摘要只在首次见到时提示一次 (localStorage 记录迁移指纹)。
@@ -418,6 +432,7 @@ export function Screener() {
         assetType,
         '1d',
         ensure,
+        ...(market === 'cn' ? [] as const : [market] as const),
       ),
     onSuccess: (data, vars) => {
       qc.invalidateQueries({ queryKey: QK.screenerCachedPrefix })
@@ -819,7 +834,7 @@ export function Screener() {
   // 执行周期由策略自身声明决定: 日线走盘后缓存/单跑, 分钟走本地分钟K分区实时跑
   const run = useMutation({
     mutationFn: ({ id, date, timeframe: tf, ensure = false }: { id: string; date: string; timeframe: '1d' | '1m'; ensure?: boolean }) =>
-      api.screenerRunPreset(id, undefined, date || undefined, extColumnsParam || undefined, assetType, tf, ensure),
+      api.screenerRunPreset(id, undefined, date || undefined, extColumnsParam || undefined, assetType, tf, ensure, ...(market === 'cn' ? [] as const : [market] as const)),
     onSuccess: (data, vars) => {
       // 同步更新卡片上的命中数
       if (!vars.date || vars.date === selectedDateRef.current) {
@@ -930,7 +945,11 @@ export function Screener() {
   })
 
   // 策略监控: 查询规则, 建立 assetType:strategyId → ruleId 映射 (只看 type=strategy 且 enabled)
-  const monitorRules = useQuery({ queryKey: QK.monitorRules, queryFn: api.monitorRulesList })
+  const monitorRules = useQuery({
+    queryKey: QK.monitorRules(),
+    queryFn: () => api.monitorRulesList(),
+    enabled: market === 'cn',
+  })
   const strategyMonitorMap = useMemo(() => {
     const m = new Map<string, string>()
     for (const r of monitorRules.data?.rules ?? []) {
@@ -942,11 +961,15 @@ export function Screener() {
   }, [monitorRules.data])
 
   const toggleStrategyMonitor = (strategyId: string, strategyName: string) => {
+    if (market !== 'cn') {
+      toast('港股/美股暂不支持策略监控', 'error')
+      return
+    }
     const existingRuleId = strategyMonitorMap.get(`${assetType}:${strategyId}`)
     if (existingRuleId) {
       // 已监控 → 删除规则
       api.monitorRuleDelete(existingRuleId).then(() =>
-        qc.invalidateQueries({ queryKey: QK.monitorRules }),
+        qc.invalidateQueries({ queryKey: QK.monitorRules() }),
       )
     } else {
       // 未监控 → 直接创建 type=strategy 规则; 必须带当前页资产类型,
@@ -968,7 +991,7 @@ export function Screener() {
         cooldown_seconds: 3600,
         severity: 'info',
         message: '',
-      }).then(() => qc.invalidateQueries({ queryKey: QK.monitorRules }))
+      }).then(() => qc.invalidateQueries({ queryKey: QK.monitorRules() }))
     }
   }
 
@@ -1011,8 +1034,9 @@ export function Screener() {
         onRun={() => handleRun(s)}
         disabled={run.isPending && activeStrategy === s.id}
         onSettings={() => setSettingsStrategyId(s.id)}
-        monitored={strategyMonitorMap.has(`${assetType}:${s.id}`)}
+        monitored={market === 'cn' && strategyMonitorMap.has(`${assetType}:${s.id}`)}
         onToggleMonitor={() => toggleStrategyMonitor(s.id, s.name)}
+        monitorHint={market !== 'cn' ? '港股/美股暂不支持策略监控' : undefined}
         timeframeBadge={isMinute ? '分钟' : undefined}
       />
     )

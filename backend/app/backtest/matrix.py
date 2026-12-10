@@ -3769,8 +3769,8 @@ def _build_basic_filter_mask_uncached(market: MarketDataMatrix, config: dict) ->
     if config.get("exclude_st"):
         asset_mask = np.array(
             [
-                not any(token in name.upper() for token in ("ST", "*ST", "退"))
-                for name in market.names
+                (not _is_cn_symbol(symbol)) or not any(token in name.upper() for token in ("ST", "*ST", "退"))
+                for symbol, name in zip(market.symbols, market.names, strict=True)
             ],
             dtype=bool,
         )
@@ -4403,6 +4403,8 @@ def _apply_bound(mask: np.ndarray, values: np.ndarray, config: dict, prefix: str
 
 
 def _symbol_in_boards(symbol: str, boards: list[str]) -> bool:
+    if not _is_cn_symbol(symbol):
+        return True
     for board in boards:
         if board == "沪主板" and symbol.startswith("60"):
             return True
@@ -4415,3 +4417,12 @@ def _symbol_in_boards(symbol: str, boards: list[str]) -> bool:
         if board == "北交所" and symbol.endswith(".BJ"):
             return True
     return False
+
+
+def _is_cn_symbol(symbol: str) -> bool:
+    upper = symbol.upper()
+    if upper.endswith((".SH", ".SZ", ".BJ")):
+        return True
+    if upper.endswith((".HK", ".US", ".NH", ".KQ")):
+        return False
+    return symbol.isdigit() and len(symbol) == 6

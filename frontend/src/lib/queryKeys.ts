@@ -12,6 +12,7 @@ export const DAILY_DATA_QUERY_PREFIXES = new Set([
   'screener-cached', 'screener-kline-batch', 'market-snapshot', 'overview-market',
   'index-quotes', 'index-daily', 'watchlist-enriched', 'kline-batch', 'kline', 'kline-latest', 'stock-levels',
   'regime-history', 'regime-latest', 'regime-states', 'regime-coverage', 'regime-phases', 'regime-mainline',
+  'market-data-status', 'market-index-list', 'abnormal-intraday',
 ])
 
 /** 分钟落盘补拉后的体检与直接消费查询, 不影响日K/财务或独立的指数分钟数据。 */
@@ -58,9 +59,12 @@ export const QK = {
   dataSources:    ['data-sources'] as const,
   capabilityMatrix: ['capability-matrix'] as const,
   quoteStatus:    ['quote-status'] as const,
+  quoteStatusMarket: (market: string) => market === 'cn' ? ['quote-status'] as const : ['quote-status', market] as const,
+  capabilityMatrixMarket: (market: string) => ['capability-matrix', market] as const,
+  sidebarIndexQuotes: (market: string) => ['index-quotes', 'sidebar', market] as const,
   quoteInterval:  ['quote-interval'] as const,
   auctionStrategyWindow: ['auction-strategy-window'] as const,
-  overviewMarket: (asOf?: string) => ['overview-market', asOf ?? 'latest'] as const,
+  overviewMarket: (asOf?: string, market = 'cn') => ['overview-market', asOf ?? 'latest', market] as const,
   indexQuotes:    ['index-quotes'] as const,
 
   // Watchlist
@@ -70,9 +74,9 @@ export const QK = {
   watchlistQuotes:      ['watchlist-quotes'] as const,
   watchlistEnriched:    (ext?: string, includeEvents = false) => ['watchlist-enriched', ext ?? '', ...candleEventKey(includeEvents)] as const,
   // 异动边缘总览 (开启监控时才查询, 参数为 min_closeness/limit)
-  abnormalOverview:     (minCloseness: number, limit: number) => ['abnormal-overview', minCloseness, limit] as const,
+  abnormalOverview:     (minCloseness: number, limit: number, market = 'cn') => market === 'cn' ? ['abnormal-overview', minCloseness, limit] as const : ['abnormal-overview', minCloseness, limit, market] as const,
   // 盘中异动信号聚合 (异动监控「盘中」tab)
-  abnormalIntraday:     (limit: number) => ['abnormal-intraday', limit] as const,
+  abnormalIntraday:     (limit: number, market = 'cn') => market === 'cn' ? ['abnormal-intraday', limit] as const : ['abnormal-intraday', limit, market] as const,
   // 不用 watchlist- 前缀: 日K历史盘中几乎不变, 若被 SSE quotes_updated 高频失效
   // (expert 1s) 会导致全自选日K每秒重拉, staleTime 形同虚设。
   // 刷新点: staleTime 过期 + Watchlist 增删自选/改蜡烛天数时的手动失效;
@@ -85,7 +89,7 @@ export const QK = {
   // 同上不嵌 symbols: 单 key + 按 symbol 增量合并, 请求集合由视口收敛
   // (见 lib/minuteBatchIncremental.ts)。
   minuteBatch:          () => ['minute-batch'] as const,
-  instrumentSearch:     (q: string, assetTypes?: string) => ['instrument-search', q, assetTypes ?? 'stock'] as const,
+  instrumentSearch:     (q: string, assetTypes?: string, market = 'cn') => market === 'cn' ? ['instrument-search', q, assetTypes ?? 'stock'] as const : ['instrument-search', q, assetTypes ?? 'stock', market] as const,
 
   // Screener
   screener:             ['screener'] as const,
@@ -96,8 +100,9 @@ export const QK = {
                           ['strategies', assetType, timeframe, includeResearch] as const,
   screenerCachedPrefix,
   screenerCachedSummary: [...screenerCachedPrefix, 'summary'] as const,
-  screenerCachedResult: (strategyId: string, asOf?: string, ext?: string, events = false) => [...screenerCachedPrefix, 'strategy', strategyId, asOf ?? '', ext ?? '', ...candleEventKey(events)] as const,
-  screenerCached:       (asOf?: string, ext?: string, events = false) => [...screenerCachedPrefix, 'all', asOf ?? '', ext ?? '', ...candleEventKey(events)] as const,
+  screenerCachedSummaryMarket: (market: string, taskId?: string) => [...screenerCachedPrefix, 'summary', market, taskId ?? ''] as const,
+  screenerCachedResult: (strategyId: string, asOf?: string, ext?: string, events = false, market = 'cn') => [...screenerCachedPrefix, 'strategy', strategyId, asOf ?? '', ext ?? '', ...candleEventKey(events), market] as const,
+  screenerCached:       (asOf?: string, ext?: string, events = false, market = 'cn') => [...screenerCachedPrefix, 'all', asOf ?? '', ext ?? '', ...candleEventKey(events), market] as const,
   screenerKlineBatch:   (asOf: string, symbols: string, days: number, events: boolean) => ['screener-kline-batch', asOf, days, events, symbols] as const,
   screenerDailyTail:    (asOf: string, symbols: string, events: boolean) => [...screenerCachedPrefix, 'daily-tail', asOf, events, symbols] as const,
   /** 扩展列迷你图: 列集 (含显示周期和天数) + 日期 + 标的集。 */
@@ -105,6 +110,11 @@ export const QK = {
   extSeries:           (colsKey: string, date?: string | null, symbolsKey?: string) => ['ext-series', colsKey, date ?? '', symbolsKey ?? ''] as const,
   marketSnapshot:       ['market-snapshot'] as const,
   limitLadder:          (asOf?: string) => ['limit-ladder', asOf] as const,
+  limitLadderMarket: (market: string, asOf?: string) => ['limit-ladder', market, asOf] as const,
+  marketIndicesList: (market: string) => ['market-index-list', market] as const,
+  marketDataStatus: (market: string) => ['market-data-status', market] as const,
+  marketIndicesQuotes: (market: string) => ['index-quotes', market] as const,
+  marketIndicesDaily: (market: string, symbol: string, start: string, end: string) => ['index-daily', market, symbol, start, end] as const,
 
   // Backtest
   backtestStatus:       ['backtest-status'] as const,
@@ -179,8 +189,8 @@ export const QK = {
   customSignalsOptions: ['custom-signals-options'] as const,
 
   // Monitor (监控规则 + 触发记录)
-  monitorRules:         ['monitor-rules'] as const,
-  monitorRuleOptions:   ['monitor-rule-options'] as const,
+  monitorRules:         (market = 'cn') => market === 'cn' ? ['monitor-rules'] as const : ['monitor-rules', market] as const,
+  monitorRuleOptions:   (market = 'cn') => market === 'cn' ? ['monitor-rule-options'] as const : ['monitor-rule-options', market] as const,
   lots:                 ['lots'] as const,
   lotsKline:            (symbols: string) => ['lots-kline', symbols] as const,
 
@@ -196,7 +206,7 @@ export const QK = {
   paperRounds:          (acc: string) => ['paper', 'rounds', acc] as const,
   paperCompare:         ['paper', 'compare'] as const,
   paperAutoRules:       (acc: string) => ['paper', 'auto-rules', acc] as const,
-  alerts:               (source?: string) => ['alerts', source ?? ''] as const,
+  alerts:               (source?: string, market = 'cn') => market === 'cn' ? ['alerts', source ?? ''] as const : ['alerts', source ?? '', market] as const,
 
   // AI 大盘复盘
   reviewReports:        ['review-reports'] as const,

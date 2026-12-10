@@ -25,7 +25,9 @@ export function parsePointPriceAlert(rule: MonitorRule, symbol?: string): PointP
   ) return null
 
   const condition = rule.conditions[0]
-  if (condition.field !== 'close' || !['>=', '<='].includes(condition.op)) return null
+  const isForeign = (rule.market ?? 'cn') !== 'cn'
+  const isPointField = condition.field === 'close' || (isForeign && condition.field === 'raw_close')
+  if (!isPointField || !['>=', '<='].includes(condition.op)) return null
   if (typeof condition.value !== 'number' || !Number.isFinite(condition.value) || condition.value <= 0) return null
 
   return {

@@ -740,7 +740,7 @@ def list_data_sources() -> dict:
 
 
 @router.get("/capability-matrix")
-def get_capability_matrix() -> dict:
+def get_capability_matrix(market: Literal["cn", "hk", "us"] = "cn") -> dict:
     """能力 x 源路由矩阵: 能力注册表 + 各源能力声明 + 当前路由偏好, 设置页一次拉全。
 
     偏好值经 preferences getters 注入 (自带合法源校验, 非法值回退默认),
@@ -751,6 +751,13 @@ def get_capability_matrix() -> dict:
     from app.services import preferences
     from app.tickflow import policy
 
+    if market != "cn":
+        from app.data_providers.capabilities import CAPABILITY_REGISTRY
+
+        return build_capability_matrix(
+            {cap["field"]: preferences.get_market_data_provider(cap["id"], market) for cap in CAPABILITY_REGISTRY},
+            tickflow_tier=policy.base_tier_name(), market=market,
+        )
     return build_capability_matrix(
         {
             "realtime_data_provider": preferences.get_realtime_data_provider(),
@@ -974,6 +981,32 @@ def test_data_source(req: CustomSourceTestIn) -> dict:
     finally:
         if temporary and provider is not None:
             provider.close()
+
+
+class MarketDataProvidersIn(BaseModel):
+    market: Literal["hk", "us"]
+    providers: dict[str, str]
+
+
+@router.put("/preferences/market-data-providers", dependencies=_MANAGE)
+def update_market_data_providers(req: MarketDataProvidersIn) -> dict:
+    from app.data_providers.capabilities import CAPABILITY_REGISTRY, require_provider_market
+    from app.services import preferences
+
+    fields = {cap["field"]: cap["id"] for cap in CAPABILITY_REGISTRY}
+    allowed = preferences._allowed_data_providers()
+    for field, provider in req.providers.items():
+        if field not in fields or provider not in allowed:
+            raise HTTPException(400, "无效的数据源或能力字段")
+        try:
+            require_provider_market(provider, fields[field], req.market)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    with preferences.mutation():
+        values = preferences.load().get("market_data_providers", {})
+        values[req.market] = {**values.get(req.market, {}), **req.providers}
+        preferences.save({"market_data_providers": values})
+    return get_capability_matrix(req.market)
 
 
 @router.put("/preferences/data-providers")
@@ -1213,6 +1246,7 @@ def minute_refresh_status(request: Request) -> dict:
 
 class RealtimeQuotesPrefs(BaseModel):
     realtime_quotes_enabled: bool
+    market: Literal["cn", "hk", "us"] = "cn"
 
 
 class RealtimeQuoteScopePrefs(BaseModel):
@@ -1243,15 +1277,17 @@ def update_realtime_quotes(req: RealtimeQuotesPrefs, request: Request) -> dict:
         else:
             depth_svc.stop_polling()
 
-    allowed = qs.is_realtime_allowed() if qs else True
+    allowed = (qs.is_realtime_allowed() if req.market == "cn" else qs.status(req.market)["realtime_allowed"]) if qs else True
     if req.realtime_quotes_enabled and not allowed:
+        if req.market != "cn":
+            raise HTTPException(409, "所选市场实时行情不可用，请在数据页配置该市场数据源")
         # 当前档位不允许开启实时行情 — 强制关闭
         preferences.save({"realtime_quotes_enabled": False})
         if qs:
             qs.disable()
         _sync_depth_polling(False)
         return {"realtime_quotes_enabled": False, "realtime_allowed": False}
-    if req.realtime_quotes_enabled:
+    if req.realtime_quotes_enabled and req.market == "cn":
         # 首用门禁: 本地完全无数据 (日K/enriched 均空, 与看板首用弹窗同口径) 时
         # 禁止开启 — 实时行情的展示 (enriched 底座 + 快照覆盖)、监控、连板梯队
         # 全部依赖本地数据, 空数据下轮询只是空转耗配额, 且无 instruments 维表。
@@ -1264,7 +1300,7 @@ def update_realtime_quotes(req: RealtimeQuotesPrefs, request: Request) -> dict:
     if req.realtime_quotes_enabled and qs and qs.is_paused():
         # 管道/数据修正运行期间禁止开启实时行情 — 防止写盘竞态
         raise HTTPException(status_code=409, detail="数据同步运行中，实时行情已临时暂停，请稍后再开启")
-    if req.realtime_quotes_enabled:
+    if req.realtime_quotes_enabled and req.market == "cn":
         # 历史完整性门禁: 检测到最近交易日的盘中快照/缺口时禁止开启 —
         # 实时 flush 写出"今天"分区后, 盘后管道的"只刷今天"分支会让停机日的
         # 半日快照永久留存。同时自动创建修复任务, 修完即可正常开启。
@@ -1305,7 +1341,10 @@ def update_realtime_quotes(req: RealtimeQuotesPrefs, request: Request) -> dict:
     preferences.save({"realtime_quotes_enabled": req.realtime_quotes_enabled})
     if qs:
         if req.realtime_quotes_enabled:
-            qs.enable()
+            if req.market == "cn":
+                qs.enable()
+            else:
+                qs.enable(req.market)
         else:
             qs.disable()
     _sync_depth_polling(req.realtime_quotes_enabled)

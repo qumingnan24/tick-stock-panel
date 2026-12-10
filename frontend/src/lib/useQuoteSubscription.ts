@@ -3,10 +3,10 @@ import { api } from './api'
 import { setFocusSymbol } from './quote-focus'
 
 /** A lease describes visible demand. Only the server's existing worker fetches quotes. */
-export function useQuoteSubscription(symbol: string, enabled = true) {
+export function useQuoteSubscription(symbol: string, enabled = true, market?: string) {
   useEffect(() => {
-    if (!symbol || !enabled) return
-    const releaseFocus = setFocusSymbol(symbol)
+    if ((!symbol && !market) || !enabled) return
+    const releaseFocus = symbol ? setFocusSymbol(symbol) : () => {}
     // A separate ID per activation prevents late cleanup from removing a new symbol.
     const id = globalThis.crypto?.randomUUID?.() ?? `detail_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`
     let active = true
@@ -19,7 +19,7 @@ export function useQuoteSubscription(symbol: string, enabled = true) {
         timer = setTimeout(renew, 20_000)
         return
       }
-      pending = api.subscribeQuotes(id, [symbol]).catch(() => {
+      pending = api.subscribeQuotes(id, symbol ? [symbol] : [], market).catch(() => {
         // Keep valid prices; freshness labels expose missing/delayed data.
       }).finally(() => {
         pending = undefined
@@ -37,5 +37,5 @@ export function useQuoteSubscription(symbol: string, enabled = true) {
       // Finish the last renewal before releasing; an abandoned window also expires.
       void (pending ?? Promise.resolve()).finally(() => api.unsubscribeQuotes(id)).catch(() => {})
     }
-  }, [symbol, enabled])
+  }, [symbol, enabled, market])
 }

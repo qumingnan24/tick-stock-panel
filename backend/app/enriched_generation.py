@@ -451,7 +451,8 @@ class EnrichedPublication:
             temporary.unlink(missing_ok=True)
 
     def _record_changed_partition(self, df: pl.DataFrame, out: Path) -> None:
-        directory = {"stock": "kline_daily_enriched", "etf": "kline_etf_enriched"}.get(self.asset_type)
+        directory = {"stock": "kline_daily_enriched", "etf": "kline_etf_enriched",
+                     "stock_hk": "kline_daily_enriched_hk", "stock_us": "kline_daily_enriched_us"}.get(self.asset_type)
         try:
             day = date.fromisoformat(out.parent.name.removeprefix("date="))
             known = (

@@ -32,7 +32,6 @@ from app.services.ext_data import (
     fix_symbol_format,
     get_ext_api_key,
     infer_fields_from_df,
-    parse_upload_file,
     rows_to_parquet,
     run_ext_data_io,
     write_ext_parquet,

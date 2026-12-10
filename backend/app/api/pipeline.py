@@ -107,6 +107,43 @@ async def _submit_job(repo, quote_service, make_run) -> dict:
     return {"job_id": job_id, "reused": False}
 
 
+@router.get("/market-status")
+def market_status(request: Request, market: str = "hk") -> dict:
+    if market not in ("hk", "us"):
+        raise HTTPException(400, "market 必须为 hk/us")
+    from app.repository import enriched_dirname
+
+    repo = request.app.state.repo
+    partitions = sorted(partition.name[5:] for partition in
+                        (repo.store.data_dir / enriched_dirname("stock", market)).glob("date=*")
+                        if any(partition.glob("*.parquet")))
+    instruments = repo.get_instruments_asset("stock", market)
+    return {"market": market, "instruments": instruments.height, "trading_days": len(partitions),
+            "earliest_date": partitions[0] if partitions else None, "latest_date": partitions[-1] if partitions else None}
+
+
+@router.post("/run-market")
+async def run_market_now(request: Request, market: str) -> dict:
+    if market not in ("hk", "us"):
+        raise HTTPException(status_code=400, detail="market 必须为 hk/us")
+    from app.data_providers.capabilities import require_provider_market
+    from app.services import preferences
+    from app.services.market_sync import run_market_sync
+
+    try:
+        require_provider_market(preferences.get_market_data_provider("daily", market), "daily", market)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    return await _submit_job(
+        request.app.state.repo,
+        getattr(request.app.state, "quote_service", None),
+        lambda progress: lambda: run_market_sync(
+            market, request.app.state.repo, request.app.state.capabilities, on_progress=progress,
+        ),
+    )
+
+
 @router.post("/adj-factor/run")
 async def run_adj_factor_now(request: Request) -> dict:
     """独立同步除权因子(全历史 + 受影响个股 enriched 局部重算), 任务化+进度轮询。

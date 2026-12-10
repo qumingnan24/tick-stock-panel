@@ -243,6 +243,11 @@ function statSort(mode: SortMode) {
 }
 
 export function ConceptAnalysis() {
+  const { market } = useMarket()
+  return market === 'cn' ? <ConceptAnalysisCn /> : <MarketNotSupportedHint pageName="概念分析" reason="当前概念表覆盖A股" />
+}
+
+function ConceptAnalysisCn() {
   const [fieldConfig, setFieldConfig] = useState<AnalysisFieldConfig>(loadConfig)
   const [showConfig, setShowConfig] = useState(false)
   const [search, setSearch] = useState('')
@@ -834,3 +839,5 @@ function ScoreExplain({ stock }: { stock?: EnrichedStock }) {
 function Part({ label, value, cls }: { label: string; value: number; cls: string }) {
   return <div className="rounded-lg bg-base/35 px-2 py-1.5"><div className="mb-1 flex justify-between text-[10px] text-muted"><span>{label}</span><span>{Math.round(value * 100)}</span></div><div className="h-1 rounded-full bg-elevated"><div className={cn('h-full rounded-full', cls)} style={{ width: `${Math.max(3, value * 100)}%` }} /></div></div>
 }
+import { useMarket } from '@/lib/market'
+import { MarketNotSupportedHint } from '@/components/MarketNotSupported'

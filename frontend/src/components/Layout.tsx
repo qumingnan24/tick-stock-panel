@@ -4,6 +4,7 @@ import { Link, NavLink, Outlet, useNavigate, useLocation } from 'react-router-do
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { motion } from 'framer-motion'
 import { useQuoteStream, useQuoteStreamStatus } from '@/lib/useQuoteStream'
+import { useQuoteSubscription } from '@/lib/useQuoteSubscription'
 import { ToastContainer, toast } from '@/components/Toast'
 import { AlertToastContainer } from '@/components/AlertToast'
 import { AiAnalysisHost } from '@/components/financials/AiAnalysisHost'
@@ -73,7 +74,7 @@ export const CORE_INDEXES = [
   { symbol: '000680.SH', name: '科创综指' },
 ] as const
 
-type CoreIndex = (typeof CORE_INDEXES)[number]
+type CoreIndex = { symbol: string; name: string }
 
 /** 亮/暗主题切换 — 状态存 localStorage, 生效见 lib/theme.ts */
 function ThemeToggle() {
@@ -129,7 +130,7 @@ function SidebarIndexQuotes({ rows, items }: { rows: IndexQuote[] | undefined; i
   const selected = pathname === '/indices' ? new URLSearchParams(search).get('symbol') || items[0]?.symbol : null
   const quoteBySymbol = new Map((rows ?? []).map(q => [q.symbol, q]))
   return (
-    <div className="tsp-sidebar-indices" aria-label="四大指数" role="group">
+    <div className="tsp-sidebar-indices" aria-label="市场指数" role="group">
       {items.map(item => {
         const q = quoteBySymbol.get(item.symbol)
         const value = q?.last_price ?? q?.close
@@ -333,6 +334,7 @@ function AIConfigBadge({ configured, model }: { configured?: boolean; model?: st
 type NavState = 'expanded' | 'rail'
 
 export function Layout() {
+  const { market } = useMarket()
   useStrategyLibrarySync()
   // ===== 共享 hooks (替代内联 useQuery) =====
   const { data: settingsState } = useSettings()
@@ -357,7 +359,7 @@ export function Layout() {
     staleTime: 60_000,
   })
   // poll=true: 全局唯一开启条件轮询 (非交易时段 60s 兜底, 交易时段靠 SSE)
-  const { data: quoteStatus } = useQuoteStatus({ poll: true })
+  const { data: quoteStatus } = useQuoteStatus({ poll: true, market })
   const { data: analysisMenus } = useQuery({
     queryKey: QK.analysisMenus,
     queryFn: api.analysisMenus,
@@ -549,20 +551,27 @@ export function Layout() {
     setUiPref('tf-nav-state', next)
   }
   // 指数条: 固定核心四只 (产品契约, 不再可配置), 常驻显示
-  const sidebarIndexes = CORE_INDEXES
-  const { data: sidebarIndexQuotes } = useQuery({
-    queryKey: [...QK.indexQuotes, 'sidebar', 'core'] as const,
-    queryFn: () => api.indexQuotes(sidebarIndexes.map(p => p.symbol)),
-    enabled: sidebarIndexes.length > 0,
-    placeholderData: (prev) => prev,
+  const { data: marketIndexList } = useQuery({
+    queryKey: QK.marketIndicesList(market),
+    queryFn: () => api.indicesMarketList(market),
+    enabled: market !== 'cn',
   })
+  const sidebarIndexes = market === 'cn' ? CORE_INDEXES : (marketIndexList?.results ?? []).map(item => ({
+    symbol: item.symbol, name: item.name || item.symbol,
+  }))
+  const { data: sidebarIndexQuotes } = useQuery({
+    queryKey: market === 'cn' ? QK.sidebarIndexQuotes(market) : QK.marketIndicesQuotes(market),
+    queryFn: () => market === 'cn' ? api.indexQuotes(sidebarIndexes.map(p => p.symbol)) : api.indicesMarketQuotes(market),
+    enabled: sidebarIndexes.length > 0,
+  })
+  useQuoteSubscription('', true, market)
 
   // SSE: 行情更新时自动刷新相关 queries + 告警通知
   useQuoteStream(realtimeEnabled, prefs?.sse_refresh_pages)
   // 实时 SSE 连接状态 — 断开时底部显示提示, 提示可能漏策略告警
   const streamStatus = useQuoteStreamStatus()
 
-  const toggleQuote = useToggleRealtimeQuotes()
+  const toggleQuote = useToggleRealtimeQuotes(market)
   const isRunning = quoteStatus?.running ?? false
   const isTrading = quoteStatus?.is_trading_hours ?? false
   // 管道/数据修正运行期间实时行情被临时暂停 — 此时禁止开启
@@ -573,7 +582,7 @@ export function Layout() {
   const isWatchlistMode = quoteMode === 'watchlist'
   const realtimeModeLabel = isWatchlistMode ? '自选' : '全市场'
   // 当前实时行情数据源名称 (插件/自定义源显示源名, tickflow 不显示)
-  const realtimeProvider = prefs?.realtime_data_provider
+  const realtimeProvider = market === 'cn' ? prefs?.realtime_data_provider : quoteStatus?.provider
   const realtimeProviderName = realtimeProvider && realtimeProvider !== 'tickflow'
     ? (findDataSource(dataSources, realtimeProvider)?.display_name || realtimeProvider)
     : null
@@ -585,6 +594,10 @@ export function Layout() {
       ? '同步期间暂停'
       : realtimeActive
         ? '运行中'
+        : realtimeUnavailable
+          ? '需配置市场数据源'
+        : quoteStatus?.error
+          ? '行情获取失败'
         : realtimeEnabled
           ? (isTrading ? '正在连接' : '等待交易时段')
           : '已关闭'
@@ -646,7 +659,7 @@ export function Layout() {
     await toggleQuote.mutateAsync(true)
     // 仅在交易时段立即获取一次行情
     if (isTrading) {
-      api.intradayRefresh().catch(() => {})
+      api.intradayRefresh(market).catch(() => {})
     }
   }
 
@@ -657,8 +670,8 @@ export function Layout() {
       return
     }
     const fresh = await qc.fetchQuery({
-      queryKey: QK.quoteStatus,
-      queryFn: api.quoteStatus,
+      queryKey: QK.quoteStatusMarket(market),
+      queryFn: () => api.quoteStatus(market),
       // 刚切换到 fuyao 等源时, 全局 staleTime 内仍可能缓存旧源的权限。
       staleTime: 0,
     })
@@ -839,6 +852,7 @@ export function Layout() {
         <div className="tsp-sidebar-scroller">
           {!railMode && (
             <div className="tsp-sidebar-tools">
+              <MarketSwitcher />
               <DataSourceHealthBadge matrix={matrix} failed={sourceHealthError} preview={isDesktop} />
               <AIConfigBadge
                 configured={settingsState?.ai_configured ?? settingsState?.has_ai_key}
@@ -901,7 +915,7 @@ export function Layout() {
               {realtimeUnavailable && !realtimeProviderName ? (
                 <>
                   <div className="flex items-center justify-between gap-2">
-                    <span className="tsp-sidebar-market-title">实时行情</span>
+                    <span className="tsp-sidebar-market-title">{market === 'cn' ? '实时行情' : 'A股实时行情'}</span>
                     <span className="tsp-sidebar-note text-[11px]">不可用</span>
                   </div>
                   <Link
@@ -917,7 +931,7 @@ export function Layout() {
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
                       <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${realtimeIndicatorClass}`} aria-hidden="true" />
-                      <span className="tsp-sidebar-market-title">实时行情</span>
+                      <span className="tsp-sidebar-market-title">{market === 'cn' ? '实时行情' : `${market === 'hk' ? '港股' : '美股'}实时行情`}</span>
                     </div>
                     <div className="mt-1 flex min-w-0 items-center gap-1 text-[11px] leading-tight">
                       <span className="tsp-sidebar-note truncate" title={realtimeProviderName ?? undefined}>{realtimeProviderName || realtimeModeLabel}</span>
@@ -927,7 +941,7 @@ export function Layout() {
                   </div>
                   <button
                     type="button"
-                    onClick={() => navigate('/settings?tab=monitoring&highlight=quotes')}
+                    onClick={() => navigate(market === 'cn' ? '/settings?tab=monitoring&highlight=quotes' : '/data')}
                     aria-label="打开实时监控设置"
                     className="tsp-sidebar-icon-button tsp-sidebar-market-config"
                     title="实时监控设置"
@@ -971,7 +985,7 @@ export function Layout() {
                     {isPaused && <div>数据同步运行中，实时行情已临时暂停</div>}
                   </div>
                 )}
-              {!isWatchlistMode && (!realtimeUnavailable || !!realtimeProviderName) && (
+              {(market !== 'cn' || (!isWatchlistMode && (!realtimeUnavailable || !!realtimeProviderName))) && (
                 <SidebarIndexQuotes rows={sidebarIndexQuotes?.rows} items={sidebarIndexes} />
               )}
             </section>
@@ -1083,6 +1097,21 @@ export function Layout() {
           </div>
         </div>
       )}
+    </div>
+  )
+}
+import { useMarket } from '@/lib/market'
+function MarketSwitcher() {
+  const { market, setMarket } = useMarket()
+  return (
+    <div className="flex gap-1 rounded-btn border border-border p-1" role="group" aria-label="股票市场">
+      {(['cn', 'hk', 'us'] as const).map(value => (
+        <button key={value} type="button" aria-pressed={market === value}
+          onClick={() => setMarket(value)}
+          className={cn('flex-1 rounded-btn px-2 py-1.5 text-xs', market === value ? 'bg-accent/15 text-accent' : 'text-muted hover:bg-hover')}>
+          {value === 'cn' ? 'A股' : value === 'hk' ? '港股' : '美股'}
+        </button>
+      ))}
     </div>
   )
 }

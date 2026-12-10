@@ -19,6 +19,8 @@ interface Props {
   preset?: Partial<MonitorRule>
   /** 极简模式: 个股场景, 隐藏 type/scope/阈值等, 只显示信号点选 */
   simple?: boolean
+  /** 当前市场; 港美股仅支持股票实时价格/涨跌幅规则 */
+  market?: MonitorRule['market']
   onClose: () => void
   onSaved?: () => void
 }
@@ -79,11 +81,12 @@ const emptyRule = (preset?: Partial<MonitorRule>): MonitorRule => ({
   ...preset,
 })
 
-export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
+export function RuleEditor({ rule, preset, simple, market: marketProp = 'cn', onClose, onSaved }: Props) {
   const qc = useQueryClient()
-  const options = useQuery({ queryKey: QK.monitorRuleOptions, queryFn: api.monitorRuleOptions })
+  const market = marketProp
+  const options = useQuery({ queryKey: QK.monitorRuleOptions(market), queryFn: () => api.monitorRuleOptions(market) })
   const { data: prefs } = usePreferences()
-  const { data: quoteStatus } = useQuoteStatus()
+  const { data: quoteStatus } = useQuoteStatus({ market })
   const quoteInterval = quoteStatus?.interval_s
   const feishuConfigured = !!(prefs?.feishu_webhook_url)
   const wecomConfigured = !!(prefs?.wecom_webhook_url)
@@ -111,6 +114,15 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
     const initial = {
       ...emptyRule(preset),
       webhook_channels: preset?.webhook_channels ?? (prefs?.webhook_default_channels ?? []),
+    }
+    if (market !== 'cn') {
+      initial.market = market
+      initial.type = preset?.type ?? 'price'
+      initial.asset_type = 'stock'
+      initial.scope = preset?.scope ?? 'symbols'
+      if (!preset?.conditions?.length) {
+        initial.conditions = [{ field: 'change_pct', op: '>=', value: 0.03 }]
+      }
     }
     if (initial.type === 'strategy' && !initial.notify_events) {
       initial.notify_events = [...DEFAULT_STRATEGY_NOTIFY_EVENTS]
@@ -173,8 +185,8 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
   // 标的搜索资产类型: ETF 一并搜股票; 指数只搜指数; 否则只搜股票。
   const symbolAssetTypes = assetType === 'etf' ? 'stock,etf' : assetType === 'index' ? 'index' : 'stock'
   const symbolSearch = useQuery({
-    queryKey: QK.instrumentSearch(symbolQuery, symbolAssetTypes),
-    queryFn: () => api.instrumentSearch(symbolQuery, 20, symbolAssetTypes),
+    queryKey: QK.instrumentSearch(symbolQuery, symbolAssetTypes, market),
+    queryFn: () => api.instrumentSearch(symbolQuery, 20, symbolAssetTypes, market),
     enabled: symbolQuery.length > 0,
   })
 
@@ -247,10 +259,10 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
       }
       if (d.type !== 'sector' && d.scope === 'symbols' && d.symbols.length === 0) throw new Error('请选择至少一只标的')
       if (d.type !== 'sector' && d.scope === 'watchlist_group' && !d.group_id) throw new Error('请选择一个自选分组')
-      return api.monitorRuleSave(d)
+      return api.monitorRuleSave({ ...d, market })
     },
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: QK.monitorRules })
+      qc.invalidateQueries({ queryKey: QK.monitorRules(market) })
       onSaved?.()
       onClose()
     },
@@ -266,7 +278,7 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
       conditions: [...d.conditions, op === 'truth'
         ? { field: 'signal_volume_surge', op: 'truth' }
         // simple 模式(个股弹窗)默认现价; 完整模式默认 RSI 超卖
-        : { field: simple ? 'close' : 'rsi_14', op: '<', value: simple ? 0 : 30 }],
+        : { field: market !== 'cn' ? 'change_pct' : simple ? 'close' : 'rsi_14', op: '<', value: simple ? 0 : 30 }],
     }))
   const removeCond = (idx: number) =>
     setDraft(d => ({ ...d, conditions: d.conditions.filter((_, i) => i !== idx) }))
@@ -315,7 +327,11 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
   )
   // 自选导入选项: 全部自选 + 各分组 (空分组隐藏) + 未分组
   const watchImportOptions = (() => {
-    const entries = watchlistQ.data?.symbols ?? []
+    const entries = (watchlistQ.data?.symbols ?? []).filter(entry => {
+      if (market === 'hk') return entry.symbol.toUpperCase().endsWith('.HK')
+      if (market === 'us') return entry.symbol.toUpperCase().endsWith('.US')
+      return true
+    })
     if (entries.length === 0) return []
     const options = [{
       key: 'all',
@@ -570,7 +586,7 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
         <div className="space-y-1.5">
           <span className="text-[11px] text-muted">资产类型</span>
           <div className="inline-flex h-9 rounded-btn border border-border overflow-hidden">
-            {(['stock', 'etf', 'index'] as const).map(t => (
+            {(['stock', 'etf', 'index'] as const).filter(t => market === 'cn' || t === 'stock').map(t => (
               <button
                 key={t}
                 type="button"
@@ -1266,9 +1282,11 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
               <select value={draft.logic} onChange={e => setDraft(d => ({ ...d, logic: e.target.value as MonitorRule['logic'] }))} className="h-7 rounded border border-border bg-base px-1.5 text-[11px] text-foreground">
                 {(options.data?.logics ?? []).map(l => <option key={l.key} value={l.key}>{l.label}</option>)}
               </select>
-              <button onClick={() => addCond('truth')} className="inline-flex items-center gap-1 text-[11px] text-accent hover:text-accent/80 cursor-pointer">
-                <Plus className="h-3 w-3" />信号条件
-              </button>
+              {market === 'cn' && (
+                <button onClick={() => addCond('truth')} className="inline-flex items-center gap-1 text-[11px] text-accent hover:text-accent/80 cursor-pointer">
+                  <Plus className="h-3 w-3" />信号条件
+                </button>
+              )}
               <button onClick={() => addCond('threshold')} className="inline-flex items-center gap-1 text-[11px] text-accent hover:text-accent/80 cursor-pointer">
                 <Plus className="h-3 w-3" />阈值条件
               </button>

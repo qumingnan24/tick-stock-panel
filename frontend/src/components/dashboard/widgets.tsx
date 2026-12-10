@@ -57,13 +57,15 @@ export function BreadthBar({ data }: { data: OverviewMarket['breadth'] }) {
   const denom = Math.max(data.total, 1)
   const upW = data.up / denom * 100
   const downW = data.down / denom * 100
-  const flatW = Math.max(0, 100 - upW - downW)
+  const flatW = data.flat / denom * 100
+  const unknownW = (data.unknown ?? 0) / denom * 100
   return (
     <div className="space-y-2">
       {/* 与上方涨跌分布同向: 左跌(绿) 右涨(红) */}
       <div className="flex h-2.5 overflow-hidden rounded-full bg-elevated">
         <div className="bg-bear/85" style={{ width: `${downW}%` }} />
         <div className="bg-muted/45" style={{ width: `${flatW}%` }} />
+        {unknownW > 0 && <div className="bg-elevated" style={{ width: `${unknownW}%` }} title="涨跌幅未知" />}
         <div className="bg-bull/85" style={{ width: `${upW}%` }} />
       </div>
       <div className="grid grid-cols-3 gap-1.5 text-[11px]">
@@ -71,6 +73,7 @@ export function BreadthBar({ data }: { data: OverviewMarket['breadth'] }) {
         <div className="rounded bg-elevated/70 px-2 py-1 text-muted">平 <span className="font-mono">{data.flat}</span></div>
         <div className="rounded bg-bull/8 px-2 py-1 text-bull">涨 <span className="font-mono">{data.up}</span></div>
       </div>
+      {!!data.unknown && <div className="text-[11px] text-muted">涨跌幅未知 <span className="font-mono">{data.unknown}</span>只</div>}
     </div>
   )
 }
@@ -99,16 +102,27 @@ export function DistributionBars({ rows }: { rows: OverviewMarket['distribution'
 }
 
 // ===== 情绪雷达 (手写 SVG) =====
-export function EmotionRadar({ radar, score }: { radar: OverviewMarket['radar']; score: number }) {
+export function EmotionRadar({ radar, score, showEmptyChart = false, reason }: {
+  radar: OverviewMarket['radar']
+  score: number | null
+  showEmptyChart?: boolean
+  reason?: string
+}) {
   const size = 240
   const cx = size / 2
   const cy = size / 2
   const maxR = 78
   const color = scoreColorValue(score)
-  if (!radar.length) return <div className="flex h-52 items-center justify-center text-xs text-muted">暂无雷达数据</div>
-  const points = radar.map((r, i) => {
-    const angle = -Math.PI / 2 + i * 2 * Math.PI / radar.length
-    const radius = maxR * Math.max(0, Math.min(100, r.value)) / 100
+  if (score == null && !showEmptyChart) return <div className="flex h-52 items-center justify-center text-xs text-muted">{reason ?? '市场覆盖不足，暂不计算情绪'}</div>
+  if (!radar.length && !showEmptyChart) return <div className="flex h-52 items-center justify-center text-xs text-muted">暂无雷达数据</div>
+  const hasValues = score != null && radar.length > 0 && radar.every(axis => Number.isFinite(axis.value))
+  const axes = radar.length ? radar : [
+    { key: 'profit', label: '赚钱', value: null }, { key: 'money', label: '量能', value: null },
+    { key: 'momentum', label: '动量', value: null }, { key: 'resilience', label: '抗跌', value: null },
+  ]
+  const points = axes.map((r, i) => {
+    const angle = -Math.PI / 2 + i * 2 * Math.PI / axes.length
+    const radius = hasValues ? maxR * Math.max(0, Math.min(100, r.value ?? 0)) / 100 : 0
     return {
       ...r,
       x: cx + Math.cos(angle) * radius,
@@ -123,14 +137,15 @@ export function EmotionRadar({ radar, score }: { radar: OverviewMarket['radar'];
   const gridPolygons = [1, 0.66, 0.33].map((level, idx) => ({
     level,
     idx,
-    points: radar.map((_, i) => {
-      const angle = -Math.PI / 2 + i * 2 * Math.PI / radar.length
+    points: axes.map((_, i) => {
+      const angle = -Math.PI / 2 + i * 2 * Math.PI / axes.length
       return `${cx + Math.cos(angle) * maxR * level},${cy + Math.sin(angle) * maxR * level}`
     }).join(' '),
   }))
   return (
-    <div className="flex justify-center">
-      <svg viewBox={`0 0 ${size} ${size}`} className="h-56 w-full">
+    <div className="flex flex-col items-center justify-center">
+      <svg role="img" aria-label={hasValues ? `情绪雷达，评分${score}` : '情绪雷达，暂无可用评分'}
+        viewBox={`0 0 ${size} ${size}`} className={`${hasValues ? 'h-56' : 'h-40'} w-full`}>
         <defs>
           <radialGradient id="emotionRadarFill" cx="50%" cy="45%" r="70%">
             <stop offset="0%" stopColor={`${color}57`} />
@@ -153,14 +168,15 @@ export function EmotionRadar({ radar, score }: { radar: OverviewMarket['radar'];
           />
         ))}
         {points.map(p => <line key={p.key} x1={cx} y1={cy} x2={p.gx} y2={p.gy} stroke="hsl(var(--border) / 0.4)" />)}
-        <polygon points={polygon} fill="url(#emotionRadarFill)" stroke={color} strokeWidth="2" />
-        {points.map(p => <circle key={p.key} cx={p.x} cy={p.y} r="2.8" fill={color} stroke="hsl(var(--surface) / 0.9)" strokeWidth="1" />)}
+        {hasValues && <polygon points={polygon} fill="url(#emotionRadarFill)" stroke={color} strokeWidth="2" />}
+        {hasValues && points.map(p => <circle key={p.key} cx={p.x} cy={p.y} r="2.8" fill={color} stroke="hsl(var(--surface) / 0.9)" strokeWidth="1" />)}
         <circle cx={cx} cy={cy} r="29" fill="url(#emotionRadarCenter)" />
-        <text x={cx} y={cy + 7} textAnchor="middle" className="fill-foreground font-mono text-[24px] font-bold">{score}</text>
+        <text x={cx} y={cy + 7} textAnchor="middle" className="fill-foreground font-mono text-[24px] font-bold">{hasValues ? score : '—'}</text>
         {points.map(p => (
           <text key={`${p.key}-label`} x={p.lx} y={p.ly + 4} textAnchor="middle" className="fill-secondary text-[10px] font-medium">{p.label}</text>
         ))}
       </svg>
+      {!hasValues && <p className="text-center text-xs leading-relaxed text-muted">{reason ?? '市场覆盖不足，暂不计算情绪'}</p>}
     </div>
   )
 }
@@ -399,15 +415,16 @@ const _SEVERITY_BAR: Record<string, string> = {
   info: 'bg-accent/40', warn: 'bg-warning', critical: 'bg-danger',
 }
 
-export function MonitorWidget({ onStockClick, activeSymbol, monitorHref }: {
+export function MonitorWidget({ onStockClick, activeSymbol, monitorHref, market = 'cn' }: {
   onStockClick: (event: AlertEvent, navList?: NavItem[]) => void
   activeSymbol?: string
   monitorHref?: string
+  market?: string
 }) {
   const customNames = useCustomSignalNames()
   const alerts = useQuery({
-    queryKey: QK.alerts(),
-    queryFn: () => api.alertsList({ days: 7, limit: 10 }),
+    queryKey: QK.alerts(undefined, market),
+    queryFn: () => api.alertsList({ days: 7, limit: 10, market }),
     refetchInterval: 10000,
   })
   const events: AlertEvent[] = alerts.data?.alerts ?? []

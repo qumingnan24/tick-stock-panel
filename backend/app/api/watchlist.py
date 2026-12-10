@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import logging
-import math
 import time
 from datetime import UTC, date, datetime
 from typing import Callable, Literal
@@ -533,6 +532,21 @@ def watchlist_enriched(
     stock_symbols = [s for s in symbols if s not in etf_set and s not in index_set]
 
     df_e, cache_date = repo.get_enriched_latest()
+    foreign_symbols = [symbol for symbol in stock_symbols if symbol.upper().endswith((".HK", ".US"))]
+    if foreign_symbols:
+        domestic_symbols = [symbol for symbol in stock_symbols if symbol not in foreign_symbols]
+        frames = [df_e.filter(pl.col("symbol").is_in(domestic_symbols))] if not df_e.is_empty() and domestic_symbols else []
+        dates = [cache_date] if domestic_symbols and cache_date else []
+        for market, suffix in (("hk", ".HK"), ("us", ".US")):
+            selected = [symbol for symbol in foreign_symbols if symbol.upper().endswith(suffix)]
+            if selected:
+                frame, market_date = repo.get_enriched_latest_market(market, selected)
+                if not frame.is_empty():
+                    frames.append(frame)
+                if market_date:
+                    dates.append(market_date)
+        df_e = pl.concat(frames, how="diagonal_relaxed") if frames else pl.DataFrame()
+        cache_date = min(dates) if dates else None
 
     # 以自选列表为主表 LEFT JOIN enriched, 保证自选的每一只都返回一行;
     # 不在 enriched 缓存里的标的 (新股/冷门股/新用户未同步) 指标为 null, 前端渲染为 "—".
@@ -623,6 +637,34 @@ def watchlist_enriched(
             df = df.with_columns(pl.col("symbol").replace_strict(name_map, default=None, return_dtype=pl.Utf8).alias("name"))
 
     # 选择内置需要的列
+    quote_service = getattr(request.app.state, "quote_service", None)
+    if foreign_symbols and quote_service is not None:
+        live_frames = []
+        for market, suffix in (("hk", ".HK"), ("us", ".US")):
+            selected = [symbol for symbol in foreign_symbols if symbol.upper().endswith(suffix)]
+            if selected:
+                frame = quote_service.get_market_stock_quotes(market, selected)
+                if not frame.is_empty():
+                    live_frames.append(frame)
+        if live_frames:
+            live = pl.concat(live_frames, how="diagonal_relaxed")
+            display_columns = ["symbol", "date", "close", "open", "high", "low", "prev_close",
+                               "change_pct", "change_amount", "amplitude", "turnover_rate", "volume", "amount", "quote_ts"]
+            live = live.with_columns(
+                pl.lit(None, dtype=pl.Float64).alias(column)
+                for column in display_columns if column not in live.columns
+            )
+            live = live.with_columns((pl.col("turnover_rate").cast(pl.Float64) * 100).alias("turnover_rate"))
+            live = live.select(display_columns).rename({column: f"live_{column}" for column in display_columns if column != "symbol"})
+            df = df.join(live, on="symbol", how="left")
+            for column in display_columns:
+                if column == "symbol":
+                    continue
+                value = pl.col(f"live_{column}")
+                if column in df.columns:
+                    value = pl.when(pl.col("live_quote_ts").is_not_null()).then(value).otherwise(pl.col(column))
+                df = df.with_columns(value.alias(column))
+            df = df.drop([f"live_{column}" for column in display_columns if column != "symbol"])
     keep = [c for c in _WATCHLIST_COLS + ["name", "float_shares", "asset_type", "prepared_daily"] if c in df.columns]
     # K 线保留引擎判定价（含容差、无价格限制日），展示列的跌停价稍后按昨收现算。
     df = df.select(*keep, daily_candle_events(df)) if include_events else df.select(keep)

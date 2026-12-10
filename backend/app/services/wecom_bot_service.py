@@ -23,7 +23,6 @@ import asyncio
 import json
 import logging
 import threading
-import time
 import uuid
 
 logger = logging.getLogger(__name__)
@@ -262,7 +261,7 @@ class WecomBotService:
                     pass  # 接收超时 → 到了心跳时间
                 # 发送业务层 ping 保活
                 await ws.send(json.dumps({"cmd": "ping"}))
-            except Exception as e:  # noqa: BLE001 — 连接断开, 抛给上层重连
+            except Exception:  # noqa: BLE001 — 连接断开, 抛给上层重连
                 raise
 
     def _log_incoming(self, raw) -> None:

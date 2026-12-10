@@ -40,12 +40,17 @@ const phaseMetrics = [
   { ...sealMetric, kind: 'dashed', visible: false },
 ]
 
-function makeOption(rows: RegimeRow[], mode: 'overview' | 'phase', theme: Theme): echarts.EChartsOption {
+function makeOption(rows: RegimeRow[], mode: 'overview' | 'phase', theme: Theme, market = 'cn'): echarts.EChartsOption {
+  const limitUpMetric = { name: market === 'cn' ? '涨停数' : '新高数', dark: '#f08079', light: '#ba544e' }
+  const limitDownMetric = { name: market === 'cn' ? '跌停数' : '新低数', dark: '#65bf9d', light: '#327c61' }
+  const dimensions = REGIME_DIMENSIONS.map(metric => ({ ...metric, name: market !== 'cn' && metric.name === '投机' ? '动量' : metric.name }))
   const phase = mode === 'phase'
   const ct = chartTheme(theme)
   const dates = rows.map(row => row.date)
   const latest = rows[rows.length - 1]
-  const metricNames = phase ? phaseMetrics : overviewMetrics
+  const metricNames = (phase ? phaseMetrics : overviewMetrics).map(metric => ({
+    ...metric, name: market === 'cn' ? metric.name : metric.name === '涨停数' ? '新高数' : metric.name === '跌停数' ? '新低数' : metric.name === '投机' ? '动量' : metric.name,
+  }))
   const stateGridIndex = phase ? 3 : 1
   const stateYAxisIndex = phase ? 3 : 2
   const axes = Array.from({ length: stateGridIndex + 1 }, (_, i) => i)
@@ -97,7 +102,7 @@ function makeOption(rows: RegimeRow[], mode: 'overview' | 'phase', theme: Theme)
     }),
     bar(limitUpMetric, rows.map(row => row.limit_up ?? null), 1, countBars),
     bar(limitDownMetric, rows.map(row => row.limit_down ?? null), 1, countBars),
-    ...REGIME_DIMENSIONS.map(metric => line(metric, rows.map(row => row[metric.field] ?? null), 0, {
+    ...dimensions.map(metric => line(metric, rows.map(row => row[metric.field] ?? null), 0, {
       lineStyle: { color: metric[theme], type: 'dashed', width: 1.4 }, z: 4,
     })),
   ]
@@ -201,21 +206,24 @@ function makeOption(rows: RegimeRow[], mode: 'overview' | 'phase', theme: Theme)
   }
 }
 
-export function HistoryChart({ rows, mode, theme, visible, selectedDate, onSelectDate }: {
+export function HistoryChart({ rows, mode, theme, visible, selectedDate, onSelectDate, market = 'cn' }: {
   rows: RegimeRow[]
   mode: 'overview' | 'phase'
   theme: Theme
   visible: boolean
   selectedDate?: string | null
   onSelectDate?: (date: string) => void
+  market?: string
 }) {
   const phase = mode === 'phase'
-  const metrics = phase ? phaseMetrics : overviewMetrics
+  const metrics = (phase ? phaseMetrics : overviewMetrics).map(metric => ({
+    ...metric, name: market === 'cn' ? metric.name : metric.name === '涨停数' ? '新高数' : metric.name === '跌停数' ? '新低数' : metric.name === '投机' ? '动量' : metric.name,
+  }))
   const [visibleMetrics, setVisibleMetrics] = useState(() => new Set(metrics.filter(metric => metric.visible).map(metric => metric.name)))
   const host = useRef<HTMLDivElement>(null)
   const instance = useRef<echarts.ECharts | null>(null)
   const applied = useRef<{ option: echarts.EChartsOption; range: string; selectedDate?: string | null } | null>(null)
-  const option = useMemo(() => makeOption(rows, mode, theme), [rows, mode, theme])
+  const option = useMemo(() => makeOption(rows, mode, theme, market), [rows, mode, theme, market])
   const range = `${rows[0].date}:${rows[rows.length - 1].date}:${rows.length}`
 
   useEffect(() => {

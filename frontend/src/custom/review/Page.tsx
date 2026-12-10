@@ -20,6 +20,7 @@ import {
 
 import { api, type OverviewMarket, type AiReviewReport, type DragonTigerStockItem } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
+import { useMarket } from '@/lib/market'
 import { cn } from '@/lib/cn'
 import { fmtPct, fmtVolume, priceColorClass } from '@/lib/format'
 import { StockPreviewDialog } from '@/components/StockPreviewDialog'
@@ -33,6 +34,7 @@ import { useReviewState } from '@/lib/useReviewStore'
 import {
   startReviewGeneration, resetReview, isReviewGenerating, cancelReviewGeneration,
   type ReviewPhase,
+  getReviewState,
 } from '@/lib/reviewStore'
 
 // ================================================================
@@ -69,6 +71,7 @@ function fmtArchivedAt(iso: string): string {
 // Phase 类型复用 store 的定义(单一来源)
 
 export function ReviewPage() {
+  const { market } = useMarket()
   const qc = useQueryClient()
   // 复盘日期:当前固定取最新交易日(后续如需日期选择可改回 useState)
   const asOf: string | undefined = undefined
@@ -77,19 +80,24 @@ export function ReviewPage() {
   const { phase, content, error, meta } = useReviewState()
   const [viewing, setViewing] = useState<AiReviewReport | null>(null)  // 查看历史报告
   const reportEndRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if ((getReviewState().market ?? 'cn') !== market) {
+      cancelReviewGeneration()
+      setViewing(null)
+    }
+  }, [market])
 
   // 看板数据(与总览页同源)
   const marketQuery = useQuery<OverviewMarket>({
-    queryKey: QK.overviewMarket(asOf),
-    queryFn: () => api.overviewMarket(asOf),
+    queryKey: QK.overviewMarket(asOf, market),
+    queryFn: () => api.overviewMarket(asOf, market),
     staleTime: 5_000,
-    placeholderData: (prev) => prev,
   })
 
   // 历史报告
   const historyQuery = useQuery<{ reports: AiReviewReport[] }>({
-    queryKey: QK.reviewReports,
-    queryFn: () => api.reviewReportsList(),
+    queryKey: [...QK.reviewReports, market],
+    queryFn: () => api.reviewReportsList(market),
   })
 
   const deleteMut = useMutation({
@@ -205,6 +213,7 @@ export function ReviewPage() {
     const reportAsOf = doneMeta?.as_of ?? marketQuery.data?.as_of ?? asOf ?? new Date().toISOString().slice(0, 10)
     try {
       await api.reviewReportSave({
+        market,
         as_of: reportAsOf,
         focus,
         content: fullContent,
@@ -214,7 +223,7 @@ export function ReviewPage() {
       })
       qc.invalidateQueries({ queryKey: QK.reviewReports })
     } catch { /* 静默 */ }
-  }, [focus, asOf, marketQuery.data, qc])
+  }, [focus, asOf, marketQuery.data, qc, market])
 
   // 主流程:生成复盘(委托给全局 store,流在后台独立运行)
   const generate = useCallback(() => {
@@ -223,8 +232,8 @@ export function ReviewPage() {
     resetReview()
     startReviewGeneration(asOf, focus, (full, doneMeta) => {
       onGenerationDone(full, doneMeta).catch(() => { /* 静默 */ })
-    })
-  }, [asOf, focus, onGenerationDone])
+    }, market)
+  }, [asOf, focus, onGenerationDone, market])
 
   // 复制全文到剪贴板(viewing 优先,与主区域显示一致)
   const copyContent = useCallback(async () => {
@@ -271,11 +280,15 @@ export function ReviewPage() {
   return (
     <>
       <PageHeader
-        title="AI 复盘"
+        title={`${market === 'cn' ? 'A股' : market === 'hk' ? '港股' : '美股'} · AI 复盘`}
         titleExtra={<Sparkles className="h-4 w-4 text-accent" />}
         subtitle={`${displayDate}${data?.emotion ? ` · 情绪 ${data.emotion.label}` : ''}`}
         right={
           <div className="flex items-center gap-1">
+            {market !== 'cn' && <button type="button" className="rounded-btn border border-border px-2 py-1 text-xs" onClick={async () => {
+              const report = await api.marketRecapData(market)
+              setViewing({ id: `template-${market}`, as_of: report.as_of ?? '', content: report.content, summary: report.summary, created_at: new Date().toISOString() })
+            }}>数据摘要</button>}
             <button
               onClick={() => { marketQuery.refetch() }}
               disabled={marketQuery.isFetching}
@@ -284,7 +297,7 @@ export function ReviewPage() {
             >
               <RefreshCw className={cn('h-3 w-3', marketQuery.isFetching && 'animate-spin')} />刷新
             </button>
-            <button
+            {market === 'cn' && <button
               onClick={openSchedule}
               className={cn(
                 'inline-flex items-center gap-1 rounded-btn border px-2 py-1 text-[11px] transition-colors',
@@ -295,7 +308,7 @@ export function ReviewPage() {
               title={reviewSched.enabled ? `定时复盘已开启 · 每日 ${String(reviewSched.hour).padStart(2,'0')}:${String(reviewSched.minute).padStart(2,'0')}` : '定时复盘'}
             >
               <Clock className="h-3 w-3" />定时
-            </button>
+            </button>}
             <button
               onClick={generate}
               disabled={isGenerating}
@@ -351,7 +364,7 @@ export function ReviewPage() {
 
 
               {/* ===== 龙虎榜 (fuyao 专有, 资金动向上下文; 复盘日联动) ===== */}
-              <DragonTigerCard date={dtDate} onOpenStock={setPreviewSymbol} />
+              {market === 'cn' && <DragonTigerCard date={dtDate} onOpenStock={setPreviewSymbol} />}
 
               {/* ===== 关注点输入 ===== */}
               <div className="flex items-center gap-2 rounded-card border border-border bg-surface/80 px-3.5 py-2.5 transition-colors focus-within:border-accent/40">

@@ -1,4 +1,5 @@
 import React from 'react'
+import { MarketProvider } from './lib/market'
 import ReactDOM from 'react-dom/client'
 import { RouterProvider } from 'react-router-dom'
 import { QueryClient, QueryCache } from '@tanstack/react-query'
@@ -107,7 +108,9 @@ async function bootstrap() {
           dehydrateOptions: { shouldDehydrateQuery: shouldPersistQuery },
         }}
       >
-        <RouterProvider router={router} />
+        <MarketProvider>
+          <RouterProvider router={router} />
+        </MarketProvider>
       </PersistQueryClientProvider>
     </React.StrictMode>,
   )

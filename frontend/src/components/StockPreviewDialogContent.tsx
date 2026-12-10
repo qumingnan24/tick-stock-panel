@@ -28,6 +28,7 @@ import { useQuoteClock } from '@/lib/useQuoteClock'
 import { ExtensionSlot } from '@/extensions/ExtensionSlot'
 import { ExtensionBoundary } from '@/extensions/ExtensionBoundary'
 import { getFrontendSlotRegistrations } from '@/extensions/registry'
+import { marketOfSymbol } from '@/lib/market'
 
 export interface Props {
   symbol: string | null
@@ -130,6 +131,7 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
   const [maximized, setMaximized] = useState(false)
   const qc = useQueryClient()
   const backdrop = useDialogBackdrop(onClose)
+  const market = marketOfSymbol(symbol)
 
   const watchlist = useQuery({
     queryKey: QK.watchlist,
@@ -137,8 +139,8 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
     enabled: !!symbol,
   })
   const monitorRules = useQuery({
-    queryKey: QK.monitorRules,
-    queryFn: api.monitorRulesList,
+    queryKey: QK.monitorRules(market),
+    queryFn: () => api.monitorRulesList(market),
     enabled: !!symbol,
   })
   // 异动边缘: 与异动页同 queryKey 共享缓存; 该股处于观察/边缘/触发状态时在图表上方显示信息条。
@@ -146,7 +148,7 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
   const abnormal = useQuery({
     queryKey: QK.abnormalOverview(0.5, 300),
     queryFn: () => api.abnormalOverview(0.5, 300),
-    enabled: !!symbol && storage.abnormalEnabled.get(false),
+    enabled: !!symbol && storage.abnormalEnabled.get(false) && market === 'cn',
   })
   const abRow = symbol
     ? abnormal.data?.rows.find(r => r.symbol === symbol)
@@ -643,12 +645,10 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
                     <RuleEditor
                       rule={null}
                       simple
-                      preset={{
-                        scope: 'symbols',
-                        symbols: [symbol],
-                        type: 'signal',
-                        logic: 'or',
-                      }}
+                      market={market}
+                      preset={market === 'cn'
+                        ? { scope: 'symbols', symbols: [symbol], type: 'signal', logic: 'or' }
+                        : { scope: 'symbols', symbols: [symbol], type: 'price', logic: 'or' }}
                       onClose={() => setShowMonitorEditor(false)}
                       onSaved={() => setShowMonitorEditor(false)}
                     />

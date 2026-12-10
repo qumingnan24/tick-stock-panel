@@ -53,7 +53,7 @@ TickFlow 是内置默认数据源;同时支持插件化接入第三方数据源(
 
 ## AI(可选)
 
-用于工作台问答、策略生成、个股分析和复盘。可在「设置 → AI 设置」选择模型服务、测试连接并保存。API 模式填写地址、模型和所需 Key。Codex CLI 模式使用服务所在环境可执行且已登录的 CLI。
+用于工作台问答、策略生成、个股分析和复盘。可在「设置 → AI 设置」选择模型服务、测试连接并保存。API 模式填写地址、模型和所需 Key。Codex CLI 模式使用服务所在环境可执行且已登录的 CLI；默认「跟随本机 Codex 默认」直接沿用 CLI 自身配置 (含 magpie 等自定义网关)。若本机 CLI 经自定义网关路由模型, 所选模型必须在该网关的模型目录 (`model_catalog_json`) 内, 否则测试连接会快速失败并提示改选「跟随本机 Codex 默认」。
 
 **Modelflare** 是「自定义」后的第一个预设。选择后填入 `https://modelflare.dev/v1`，采用 Chat Completions，并以 `gpt-5.6-sol` 为示例模型。填入支持该模型的 Modelflare API Key，测试连接后保存。模型可按 Key 所在分组修改。[Modelflare 快速开始](https://docs.modelflare.dev/zh/quickstart/)
 

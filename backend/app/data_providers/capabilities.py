@@ -51,6 +51,7 @@ CAPABILITY_REGISTRY: list[dict] = [
         "field": "realtime_data_provider",
         "default": "tickflow",
         "tf_tier": "starter",
+        "tf_foreign_tier": "free",
     },
     {
         "id": "minute",
@@ -143,7 +144,30 @@ def _display_of(sources: list[dict], name: str) -> str:
     return name
 
 
-def build_capability_matrix(current: dict[str, str], tickflow_tier: str = "none") -> dict:
+def provider_supports_market(name: str, dataset: str, market: str) -> bool:
+    if market == "cn" or name == "tickflow":
+        return True
+    if name in {"fuyao", "tdxquant"}:
+        return False
+    try:
+        provider = custom_sources.get_provider(name)
+        declared = getattr(provider, "supported_markets", None)
+        if isinstance(declared, dict):
+            declared = declared.get(dataset)
+        return declared is None or market in declared
+    except (KeyError, ValueError):
+        return False
+
+
+def require_provider_market(name: str, dataset: str, market: str) -> None:
+    from app.markets import get_market
+
+    label = get_market(market).label
+    if not provider_supports_market(name, dataset, market):
+        raise ValueError(f"数据源 {name} 不支持{label}{dataset}，请在数据页配置该市场的数据源")
+
+
+def build_capability_matrix(current: dict[str, str], tickflow_tier: str = "none", market: str = "cn") -> dict:
     """注册表 + 源能力声明 + 当前偏好 → 能力路由矩阵。
 
     current 为 {偏好字段: 当前值}, 由 API 层经 preferences getters 注入;
@@ -163,7 +187,8 @@ def build_capability_matrix(current: dict[str, str], tickflow_tier: str = "none"
     for cap in CAPABILITY_REGISTRY:
         # field=None → 不可路由能力 (仅 TickFlow 提供, 无路由偏好), 生效源恒为默认
         effective = current.get(cap["field"], cap["default"]) if cap["field"] else cap["default"]
-        tf_available = tier_rank >= _TIER_RANK[cap["tf_tier"]]
+        required_tier = cap.get("tf_foreign_tier", cap["tf_tier"]) if market != "cn" else cap["tf_tier"]
+        tf_available = tier_rank >= _TIER_RANK[required_tier]
         candidates: list[dict] = []
         pending: list[dict] = []
         if tf_available:
@@ -179,6 +204,10 @@ def build_capability_matrix(current: dict[str, str], tickflow_tier: str = "none"
                 "status": s["status"],
                 "note": None if s["available"] else (s["status"] or "不可用"),
             }
+            if not provider_supports_market(s["name"], cap["id"], market):
+                entry.update(available=False, note="不支持所选市场", status="不支持所选市场")
+                pending.append(entry)
+                continue
             (candidates if s["available"] else pending).append(entry)
         usable = any(c["name"] == effective for c in candidates)
         capabilities.append({
@@ -187,7 +216,7 @@ def build_capability_matrix(current: dict[str, str], tickflow_tier: str = "none"
             "desc": cap["desc"],
             "field": cap["field"],
             "default": cap["default"],
-            "tf_tier": cap["tf_tier"],
+            "tf_tier": required_tier,
             "tf_available": tf_available,
             "usable": usable,
             "current": effective,
@@ -197,7 +226,10 @@ def build_capability_matrix(current: dict[str, str], tickflow_tier: str = "none"
             "candidates": candidates,
             "pending": pending,
         })
-    return {"tickflow_tier": tier_base, "capabilities": capabilities}
+    result = {"tickflow_tier": tier_base, "capabilities": capabilities}
+    if market != "cn":
+        result["market"] = market
+    return result
 
 
 # ---------------------------------------------------------------------------

@@ -39,7 +39,7 @@ import './grid.css'
 import { X } from 'lucide-react'
 import { cn } from '@/lib/cn'
 import { GRID_COLS, GRID_MARGIN, GRID_ROW_HEIGHT, compactLayout, normalizeLayout, type DashboardItem } from './layout'
-import { DEFAULT_LAYOUT, isKnownWidgetType, minSizeOf, widgetDef } from './registry'
+import { DEFAULT_LAYOUT, isKnownWidgetType, minSizeOf, widgetDef, widgetLabel } from './registry'
 import type { WidgetCtx } from './registry'
 
 export function normalizeDashboardLayout(blob: unknown): DashboardItem[] {
@@ -137,7 +137,7 @@ export function DashboardGrid({ ctx, items, onItemsChange, editing }: DashboardG
                   <div className="absolute inset-x-0 top-0 z-10 flex h-6 items-center justify-between rounded-t-card bg-surface/95 pl-2 pr-5 text-[10px] text-secondary shadow-sm">
                     <span className="flex min-w-0 items-center gap-1">
                       {Icon && <Icon className="h-3 w-3 shrink-0 text-accent" />}
-                      <span className="truncate">{def?.label ?? it.t}{it.t === 'ext-link' && it.p?.title ? ` · ${it.p.title}` : ''}</span>
+                      <span className="truncate">{widgetLabel(it.t, ctx.data.market)}{it.t === 'ext-link' && it.p?.title ? ` · ${it.p.title}` : ''}</span>
                     </span>
                     <button
                       type="button"

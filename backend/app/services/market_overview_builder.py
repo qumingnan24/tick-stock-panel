@@ -636,3 +636,145 @@ def build_market_overview(
         "concept_rank": concept_rank,
         "industry_rank": industry_rank,
     })
+def build_market_overview_market(repo, market: str, as_of: date | None = None) -> dict:
+    from statistics import median
+
+    from app.markets import get_market
+    from app.services.regime_builder import _score
+    from app.services.screener import ScreenerService
+
+    meta = get_market(market)
+    service = ScreenerService(repo, market=market)
+    latest_date = service.latest_date()
+    as_of = as_of or latest_date
+    frame = service._load_enriched_for_date(as_of) if as_of else pl.DataFrame()
+    rows = frame.to_dicts() if not frame.is_empty() else []
+    total = len(rows)
+    reader = getattr(repo, "get_instruments_asset", None)
+    instruments = reader("stock", market) if callable(reader) else pl.DataFrame()
+    expected_symbols = set(instruments["symbol"].drop_nulls().to_list()) if "symbol" in instruments.columns else set()
+    observed_symbols = {row["symbol"] for row in rows}
+    covered = len(observed_symbols & expected_symbols) if expected_symbols else len(observed_symbols)
+    coverage = {
+        "expected": len(expected_symbols) or None, "covered": covered,
+        "observed": len(observed_symbols),
+        "status": ("complete" if expected_symbols <= observed_symbols else "partial") if expected_symbols else "unknown",
+        "pct": covered / len(expected_symbols) * 100 if expected_symbols else None,
+        "latest_date": str(latest_date) if latest_date else None,
+    }
+    changes = [_finite(row.get("change_pct")) for row in rows]
+    changes = [value for value in changes if value is not None]
+    up = sum(value > 0 for value in changes)
+    down = sum(value < 0 for value in changes)
+    average = sum(changes) / len(changes) if changes else None
+    median_change = median(changes) if changes else None
+    ma_counts = {
+        period: sum(_finite(row.get(f"ma{period}")) not in (None, 0) and _finite(row.get("close")) is not None for row in rows)
+        for period in (5, 20, 60)
+    }
+    above = {
+        period: sum((_finite(row.get(f"ma{period}")) or 0) > 0 and
+                    (_finite(row.get("close")) or 0) > (_finite(row.get(f"ma{period}")) or 0)
+                    for row in rows)
+        for period in (5, 20, 60)
+    }
+    highs = sum(bool(row.get("signal_n_day_high")) or
+                ((_finite(row.get("high_60d")) or 0) > 0 and
+                 (_finite(row.get("close")) or 0) >= row["high_60d"] * .995) for row in rows)
+    lows = sum(bool(row.get("signal_n_day_low")) or
+               ((_finite(row.get("low_60d")) or 0) > 0 and
+                (_finite(row.get("close")) or 0) <= row["low_60d"] * 1.005) for row in rows)
+    volumes = [_finite(row.get("vol_ratio_5d")) for row in rows]
+    volumes = [value for value in volumes if value is not None]
+    volume_ratio = sum(volumes) / len(volumes) if volumes else None
+    amounts = [_finite(row.get("amount")) for row in rows]
+    amounts = [value for value in amounts if value is not None]
+    observed_amount = sum(amounts)
+    amount = observed_amount if total and len(amounts) == total else None
+    turnovers = [_finite(row.get("turnover_rate")) for row in rows]
+    turnovers = [value for value in turnovers if value is not None]
+    def share(count):
+        return count / total * 100 if total else 0
+    radar = []
+    score = None
+    sample_score = None
+    emotion_scope = "unavailable"
+    scoring_rows = list({
+        row["symbol"]: row for row in rows
+        if _finite(row.get("change_pct")) is not None
+        and _finite(row.get("vol_ratio_5d")) is not None
+        and (_finite(row.get("close")) or 0) > 0
+        and (_finite(row.get("high_60d")) or 0) > 0
+    }.values())
+    sample_size = len(scoring_rows)
+    if sample_size >= 2:
+        sample_changes = [float(row["change_pct"]) for row in scoring_rows]
+        sample_up = sum(value > 0 for value in sample_changes) / sample_size * 100
+        sample_down = sum(value < 0 for value in sample_changes) / sample_size * 100
+        sample_average = sum(sample_changes) / sample_size
+        sample_volume = sum(float(row["vol_ratio_5d"]) for row in scoring_rows) / sample_size
+        sample_highs = sum(
+            bool(row.get("signal_n_day_high"))
+            or float(row["close"]) >= float(row["high_60d"]) * .995
+            for row in scoring_rows
+        ) / sample_size * 100
+        radar = [
+            {"key": "profit", "label": "赚钱", "value": round(_score(sample_up, 20, 80) * .6 + _score(sample_average, -.02, .02) * .4)},
+            {"key": "money", "label": "量能", "value": round(_score(sample_volume, .6, 1.8))},
+            {"key": "momentum", "label": "动量", "value": round(_score(sample_highs, .5, 8))},
+            {"key": "resilience", "label": "抗跌", "value": 100 - round(_score(sample_down, 20, 80))},
+        ]
+        radar_score = round(sum(item["value"] for item in radar) / len(radar))
+        emotion_scope = "market" if coverage["status"] == "complete" and sample_size == total else "sample"
+        if emotion_scope == "market":
+            score = radar_score
+        else:
+            sample_score = radar_score
+    displayed_score = score if score is not None else sample_score
+    emotion_label = "评分不可用" if displayed_score is None else "强势" if displayed_score >= 70 else "震荡" if displayed_score >= 45 else "偏冷"
+    if emotion_scope == "sample":
+        emotion_label = f"样本{emotion_label}"
+    emotion_reason = (
+        f"基于{sample_size}只有效日K的样本情绪，不代表全市场。"
+        if emotion_scope == "sample" else
+        f"基于已知证券目录中{sample_size}只标的的有效日K。"
+        if emotion_scope == "market" else
+        f"评分样本不足：当前{total}只日K中，涨跌幅、量比和60日高点同时有效的标的仅{sample_size}只，至少需要2只。"
+    )
+    return _json_safe({
+        "as_of": str(as_of) if as_of else None, "market": market,
+        "coverage": coverage,
+        "quote_status": {"enabled": False, "is_trading_hours": False},
+        "indices": [], "breadth": {
+            "total": total, "up": up, "down": down, "flat": sum(value == 0 for value in changes),
+            "unknown": total - len(changes),
+            "up_pct": share(up), "down_pct": share(down), "avg_pct": average, "median_pct": median_change,
+            "strong_up": sum(value >= .03 for value in changes),
+            "strong_down": sum(value <= -.03 for value in changes),
+        },
+        "amount": {"total": amount, "avg": amount / total if amount is not None else None,
+                   "observed_total": observed_amount, "available": len(amounts)},
+        "boards": [{"board": meta.label, "count": total, "up": up, "down": down, "amount": amount}],
+        "limit": {"limit_up": highs, "limit_down": lows, "broken": 0, "failed": 0,
+                  "max_boards": 0, "seal_rate": None, "tiers": [], "sealed_ready": False},
+        "distribution": _pct_band_rows(changes),
+        "trend": {
+            **{f"above_ma{period}": count for period, count in above.items()},
+            **{f"above_ma{period}_pct": count / ma_counts[period] * 100 if ma_counts[period] else None for period, count in above.items()},
+            "new_high": highs, "new_low": lows,
+        },
+        "activity": {"avg_turnover": sum(turnovers) / len(turnovers) if turnovers else None,
+                     "high_turnover": sum(value >= 10 for value in turnovers) if turnovers else None,
+                     "high_vol_ratio": sum(value >= 1.5 for value in volumes) / len(volumes) * 100 if volumes else None,
+                     "vol_ratio": volume_ratio},
+        "radar": radar, "emotion": {
+            "score": score, "label": emotion_label, "sample_score": sample_score,
+            "scope": emotion_scope, "sample_size": sample_size, "reason": emotion_reason,
+        },
+        "top_gainers": _top_rows(rows, "change_pct", True),
+        "top_losers": _top_rows(rows, "change_pct", False),
+        "turnover_leaders": _top_rows(rows, "amount", True),
+        "active_leaders": _top_rows(rows, "vol_ratio_5d", True),
+        "concept_rank": {"leading": [], "lagging": []},
+        "industry_rank": {"leading": [], "lagging": []},
+    })

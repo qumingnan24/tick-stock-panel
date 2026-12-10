@@ -16,7 +16,6 @@ import logging
 import os
 import threading
 import time
-import uuid
 from collections import OrderedDict
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
@@ -40,9 +39,14 @@ from app.market_time import CN_TZ, cn_today
 from app.parquet import ENRICHED_STORAGE_SCHEMA, parquet_glob, scan_enriched_parquet
 from app.polars_guard import guarded_collect
 from app.services.minute_adjust import apply_minute_adjustment, minute_basis_is_raw
+from app.services.shared_work import SharedWork
 from app.startup_diagnostics import startup_phase
 
 logger = logging.getLogger(__name__)
+_market_enriched_work = SharedWork(
+    "enriched.market", max_entries=8, max_pending=16, max_bytes=128 * 1024 * 1024,
+    size_of=lambda frame: frame.estimated_size(),
+)
 
 # GH #480: 后台 warmup 因世代漂移被丢弃时的有界重建上限。compute 窗口长达
 # 数十秒, 启动期与 quote 实时刷新的 commit 撞车后若不重建, 历史缓存长期
@@ -87,13 +91,21 @@ def replace_with_retry(src: Path, dst: Path, *, attempts: int = 10, delay_s: flo
     raise last  # type: ignore[misc]  # attempts >= 1 时 last 必已赋值
 
 
-def enriched_dirname(asset_type: str) -> str:
+def enriched_dirname(asset_type: str, market: str = "cn") -> str:
     """asset_type → enriched parquet 目录名。ETF 走独立目录, 其余(stock)用日K enriched。"""
-    return {"stock": "kline_daily_enriched", "etf": "kline_etf_enriched", "index": "kline_index_enriched"}[asset_type]
+    from app.markets import get_market
+
+    get_market(market)
+    name = {"stock": "kline_daily_enriched", "etf": "kline_etf_enriched", "index": "kline_index_enriched"}[asset_type]
+    return f"{name}_{market}" if market != "cn" and asset_type != "etf" else name
 
 
-def daily_dirname(asset_type: str) -> str:
-    return {"stock": "kline_daily", "etf": "kline_etf_daily", "index": "kline_index_daily"}[asset_type]
+def daily_dirname(asset_type: str, market: str = "cn") -> str:
+    from app.markets import get_market
+
+    get_market(market)
+    name = {"stock": "kline_daily", "etf": "kline_etf_daily", "index": "kline_index_daily"}[asset_type]
+    return f"{name}_{market}" if market != "cn" and asset_type != "etf" else name
 
 
 # 盘中递推状态的最长窗口 (交易日): MA60 部分和 tail(59)、60 日动量 tail(60)
@@ -139,6 +151,14 @@ class DataStore:
         for sub in (
             "kline_daily",
             "kline_daily_enriched",
+            "kline_daily_hk",
+            "kline_daily_enriched_hk",
+            "kline_daily_us",
+            "kline_daily_enriched_us",
+            "kline_index_daily_hk",
+            "kline_index_daily_us",
+            "instruments_index_hk",
+            "instruments_index_us",
             "kline_index_daily",
             "kline_index_enriched",
             "kline_etf_daily",
@@ -212,6 +232,9 @@ class DataStore:
             )
         }
         views["kline_enriched"] = parquet_glob(self.data_dir / "kline_daily_enriched")
+        for market in ("hk", "us"):
+            views[f"kline_daily_{market}"] = parquet_glob(self.data_dir / daily_dirname("stock", market))
+            views[f"kline_enriched_{market}"] = parquet_glob(self.data_dir / enriched_dirname("stock", market))
         views.update({
             f"financials_{table}": parquet_glob(self.data_dir / "financials" / table, "*.parquet")
             for table in ("metrics", "income", "balance_sheet", "cash_flow", "shares")
@@ -1304,20 +1327,32 @@ class KlineRepository:
         """保留定向补齐的最新展示行，按已有 generation 验证有效性。"""
         if frame.is_empty():
             return
-        snapshot = self.get_enriched_generation_snapshot(asset_type)
         latest = frame.sort("date").unique(subset=["symbol"], keep="last")
+        from app.markets import market_of
+
+        namespaces = {
+            symbol: f"stock_{market_of(symbol)}" if asset_type == "stock" and market_of(symbol) != "cn" else asset_type
+            for symbol in latest["symbol"].to_list()
+        }
+        snapshots = {namespace: self.get_enriched_generation_snapshot(namespace) for namespace in set(namespaces.values())}
         with self._prepared_daily_lock:
             for part in latest.partition_by("symbol"):
                 key = (asset_type, part["symbol"][0])
                 day = part["date"][0]
-                self._prepared_daily[key] = (day, snapshot.through(day), part)
+                self._prepared_daily[key] = (day, snapshots[namespaces[part["symbol"][0]]].through(day), part)
                 self._prepared_daily.move_to_end(key)
             while len(self._prepared_daily) > 1024:
                 self._prepared_daily.popitem(last=False)
 
     def get_prepared_daily(self, asset_type: str, symbols: list[str]) -> pl.DataFrame:
         """热路径仅读有界快照与版本标记，不扫描历史文件或访问上游。"""
-        snapshot = self.get_enriched_generation_snapshot(asset_type)
+        from app.markets import market_of
+
+        namespaces = {
+            symbol: f"stock_{market_of(symbol)}" if asset_type == "stock" and market_of(symbol) != "cn" else asset_type
+            for symbol in symbols
+        }
+        snapshots = {namespace: self.get_enriched_generation_snapshot(namespace) for namespace in set(namespaces.values())}
         parts = []
         with self._prepared_daily_lock:
             for symbol in symbols:
@@ -1326,7 +1361,7 @@ class KlineRepository:
                 if entry is None:
                     continue
                 day, version, frame = entry
-                if snapshot.through(day) != version:
+                if snapshots[namespaces[symbol]].through(day) != version:
                     del self._prepared_daily[key]
                 else:
                     parts.append(frame)
@@ -1502,10 +1537,20 @@ class KlineRepository:
             return pl.DataFrame()
         return self._etf_instruments_cache
 
-    def get_instruments_asset(self, asset_type: str) -> pl.DataFrame:
+    def get_instruments_asset(self, asset_type: str, market: str = "cn") -> pl.DataFrame:
         """按资产类型返回 instruments；老 stock 路径保持原样。"""
         if asset_type == "stock":
-            return self.get_instruments()
+            from app.markets import get_market
+
+            exchanges = get_market(market).exchanges
+            frame = self.get_instruments()
+            if frame.is_empty() or "symbol" not in frame.columns:
+                return frame
+            if market == "cn":
+                return frame.filter(~pl.col("symbol").str.to_uppercase().str.ends_with(".HK") & ~pl.col("symbol").str.to_uppercase().str.ends_with(".US"))
+            return frame.filter(pl.any_horizontal([
+                pl.col("symbol").str.to_uppercase().str.ends_with(f".{exchange}") for exchange in exchanges
+            ]))
         if asset_type == "index":
             df = self.get_index_instruments()
             if not df.is_empty() and "asset_type" in df.columns:
@@ -1591,6 +1636,11 @@ class KlineRepository:
         refresh_latest: bool = True,
     ) -> pl.DataFrame:
         """单股日K查询。refresh_latest=False 时只叠加已就绪的最新日快照。"""
+        from app.markets import market_of
+
+        market = market_of(symbol)
+        if market != "cn":
+            return self.get_daily_market(market, symbol, start, end, columns)
         from datetime import timedelta
         self._assert_daily_usable(symbols=[symbol], end=end)
 
@@ -1672,6 +1722,19 @@ class KlineRepository:
         columns: list[str] | None = None,
     ) -> pl.DataFrame:
         """批量日K查询。"""
+        from app.markets import market_of
+
+        foreign = [symbol for symbol in symbols if market_of(symbol) != "cn"]
+        if foreign:
+            frames = [
+                self.get_enriched_range_market(market, start, end, [symbol for symbol in foreign if market_of(symbol) == market])
+                for market in ("hk", "us") if any(market_of(symbol) == market for symbol in foreign)
+            ]
+            domestic = [symbol for symbol in symbols if symbol not in foreign]
+            if domestic:
+                frames.append(self.get_daily_batch(domestic, start, end, columns))
+            frame = pl.concat(frames, how="diagonal_relaxed")
+            return frame.select([column for column in columns if column in frame.columns]) if columns and not frame.is_empty() else frame
         self._assert_daily_usable(symbols=symbols, end=end)
         cached, cache_date = self.get_enriched_latest(symbols=symbols, end=end)
         if cached is not None and not cached.is_empty() and cache_date:
@@ -1816,7 +1879,13 @@ class KlineRepository:
         columns: list[str] | None = None,
         *,
         refresh_latest: bool = True,
+        market: str | None = None,
     ) -> pl.DataFrame:
+        from app.markets import market_of
+
+        market = market or market_of(symbol)
+        if market in ("hk", "us"):
+            return self.get_daily_market(market, symbol, start, end, columns)
         if asset_type == "stock":
             return self.get_daily(symbol, start, end, columns, refresh_latest=refresh_latest)
         if asset_type == "index":
@@ -1824,6 +1893,119 @@ class KlineRepository:
         if asset_type == "etf":
             return self.get_etf_daily(symbol, start, end, columns)
         return pl.DataFrame()
+
+    def latest_enriched_date_market(self, market: str) -> date | None:
+        root = self.store.data_dir / enriched_dirname("stock", market)
+        if market != "cn":
+            get_enriched_generation(self.store.data_dir, f"stock_{market}")
+        dates = []
+        for partition in root.glob("date=*"):
+            try:
+                day = date.fromisoformat(partition.name[5:])
+            except ValueError:
+                continue
+            if any(partition.glob("*.parquet")):
+                dates.append(day)
+        return max(dates) if dates else None
+
+    def get_enriched_range_market(
+        self, market: str, start: date, end: date, symbols: list[str] | None = None,
+        columns: list[str] | None = None,
+    ) -> pl.DataFrame:
+        from app.indicators.pipeline import compute_all, compute_indicators
+
+        root = self.store.data_dir / enriched_dirname("stock", market)
+        if not any(root.glob("date=*/*.parquet")):
+            return pl.DataFrame()
+        partitions = []
+        for partition in root.glob("date=*"):
+            try:
+                day = date.fromisoformat(partition.name[5:])
+            except ValueError:
+                continue
+            if day <= end:
+                partitions.append((day, partition))
+        partitions.sort()
+        earlier = [part for day, part in partitions if day < start][-300:]
+        paths = [str(file) for part in earlier + [part for day, part in partitions if day >= start]
+                 for file in part.glob("*.parquet")]
+        if not paths:
+            return pl.DataFrame()
+        namespace = "stock" if market == "cn" else f"stock_{market}"
+        generation = get_enriched_generation(self.store.data_dir, namespace)
+        fingerprints = tuple((file, Path(file).stat().st_mtime_ns, Path(file).stat().st_size) for file in paths)
+        instrument_path = self.store.data_dir / "instruments" / "instruments.parquet"
+        instrument_version = instrument_path.stat().st_mtime_ns if instrument_path.exists() else None
+        key = (market, start, end, tuple(sorted(symbols)) if symbols is not None else None,
+               tuple(sorted(columns)) if columns is not None else None, generation, fingerprints, instrument_version)
+
+        def compute():
+            lazy = scan_enriched_parquet(paths).filter(pl.col("date") <= end)
+            if symbols is not None:
+                lazy = lazy.filter(pl.col("symbol").is_in(symbols))
+            frame = lazy.sort(["symbol", "date"]).collect()
+            if frame.is_empty():
+                return frame
+            instruments = self.get_instruments_asset("stock", market)
+            instrument_columns = [column for column in ("symbol", "name", "total_shares", "float_shares")
+                       if column in instruments.columns and (column == "symbol" or column not in frame.columns)]
+            if "symbol" in instrument_columns and len(instrument_columns) > 1:
+                frame = frame.join(instruments.select(instrument_columns), on="symbol", how="left")
+            universe = frame["symbol"].unique().sort().to_list()
+            results = [
+                (compute_all(frame.filter(pl.col("symbol").is_in(universe[offset:offset + 500])), market=market)
+                 if columns is None else compute_indicators(
+                     frame.filter(pl.col("symbol").is_in(universe[offset:offset + 500])), needed=set(columns),
+                 ).select(columns))
+                .filter(pl.col("date") >= start)
+                for offset in range(0, len(universe), 500)
+            ]
+            if get_enriched_generation(self.store.data_dir, namespace) != generation:
+                raise EnrichedGenerationUnavailableError("市场数据正在更新，请稍后重试")
+            return pl.concat(results, how="diagonal_relaxed")
+
+        return _market_enriched_work.run(key, compute, ttl_s=60)
+
+    def get_enriched_latest_market(
+        self, market: str, symbols: list[str] | None = None,
+    ) -> tuple[pl.DataFrame, date | None]:
+        latest = self.latest_enriched_date_market(market)
+        if latest is None:
+            return pl.DataFrame(), None
+        return self.get_enriched_range_market(market, latest, latest, symbols), latest
+
+    def get_daily_market(
+        self, market: str, symbol: str, start: date, end: date,
+        columns: list[str] | None = None,
+    ) -> pl.DataFrame:
+        frame = self.get_enriched_range_market(market, start, end, [symbol])
+        if columns and not frame.is_empty():
+            frame = frame.select([column for column in columns if column in frame.columns])
+        return frame
+
+    def get_market_index_daily(
+        self, market: str, symbol: str, start: date | None = None, end: date | None = None,
+        days: int = 250,
+    ) -> pl.DataFrame:
+        from app.markets import get_market
+        from app.parquet import scan_daily_parquet
+        from app.services.index_sync_market import list_market_indices
+
+        get_market(market)
+        if symbol not in {item["symbol"] for item in list_market_indices(market)}:
+            raise ValueError("所选指数不属于当前市场")
+        root = self.store.data_dir / daily_dirname("index", market)
+        if not any(root.glob("date=*/*.parquet")):
+            return pl.DataFrame()
+        paths = [str(file) for file in root.glob("date=*/*.parquet")]
+        lazy = scan_daily_parquet(paths).filter(pl.col("symbol") == symbol)
+        if start:
+            lazy = lazy.filter(pl.col("date") >= start)
+        if end:
+            lazy = lazy.filter(pl.col("date") <= end)
+        if start is None and end is None:
+            lazy = lazy.sort("date", descending=True).head(days)
+        return lazy.sort("date").collect()
 
     def chart_history_version(
         self, timeframe: str, asset_type: str, symbol: str, start: date, end: date,
@@ -2525,20 +2707,43 @@ class KlineRepository:
     # 写入 (Pipeline / Sync)
     # ================================================================
 
-    def append_daily(self, df: pl.DataFrame) -> None:
+    def append_daily(self, df: pl.DataFrame, market: str = "cn") -> None:
         """按日分区写入日K数据 (merge-upsert)。"""
         if df.is_empty():
             return
-        self._write_daily_partition(df, "kline_daily")
+        self._write_daily_partition(df, daily_dirname("stock", market))
 
-    def append_enriched(self, df: pl.DataFrame) -> None:
+    def append_enriched(self, df: pl.DataFrame, market: str = "cn") -> None:
         """按日分区写入 enriched 数据 (merge-upsert)。磁盘仅写入 14 列存储列。"""
         if df.is_empty():
             return
         from app.indicators.pipeline import ENRICHED_STORAGE_COLS
         storage_cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
         df_storage = df.select(storage_cols)
-        self._write_daily_partition(df_storage, "kline_daily_enriched")
+        if market != "cn":
+            df_storage = df_storage.cast(
+                {column: ENRICHED_STORAGE_SCHEMA[column] for column in df_storage.columns if column in ENRICHED_STORAGE_SCHEMA},
+                strict=False,
+            )
+            publication = EnrichedPublication(self.store.data_dir, f"stock_{market}", recover=True)
+            publication.begin()
+            try:
+                root = self.store.data_dir / enriched_dirname("stock", market)
+                for partition in df_storage.partition_by("date"):
+                    day = partition["date"][0]
+                    out = root / f"date={day.isoformat()}" / "part.parquet"
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    existing = pl.read_parquet(out, glob=False) if out.exists() else pl.DataFrame()
+                    merged = (pl.concat([existing, partition], how="diagonal_relaxed") if not existing.is_empty() else partition)
+                    merged = merged.unique("symbol", keep="last").sort("symbol")
+                    if existing.is_empty() or not existing.equals(merged):
+                        publication.write_parquet(merged, out)
+                publication.commit()
+            except BaseException:
+                publication.abandon()
+                raise
+            return
+        self._write_daily_partition(df_storage, enriched_dirname("stock", market))
 
     def append_index_daily(self, df: pl.DataFrame) -> None:
         """按日分区写入指数日K数据 (merge-upsert)。"""

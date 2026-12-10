@@ -13,7 +13,8 @@ export function n(v: number | null | undefined) {
   return typeof v === 'number' && Number.isFinite(v) ? v : null
 }
 
-export function scoreColor(v: number) {
+export function scoreColor(v: number | null) {
+  if (v == null) return '#94A3B8'
   // A 股惯例: 强势=红, 弱式=绿
   if (v >= 70) return '#F04438'
   if (v >= 55) return '#FB923C'
@@ -25,6 +26,11 @@ export function scoreColor(v: number) {
 export function fmtPrice(v: number | null | undefined, digits = 2) {
   const x = n(v)
   return x == null ? '—' : x.toFixed(digits)
+}
+
+export function fmtPercent(v: number | null | undefined, digits = 0) {
+  const value = n(v)
+  return value == null ? '—' : `${value.toFixed(digits)}%`
 }
 
 export function fmtIndexPct(v: number | null | undefined) {

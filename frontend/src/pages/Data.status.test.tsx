@@ -9,7 +9,9 @@ import { MemoryRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Data } from './Data'
-import type { DataStatus } from '@/lib/api'
+import { api, type DataStatus } from '@/lib/api'
+import { MarketProvider, type Market } from '@/lib/market'
+import { storage } from '@/lib/storage'
 
 vi.mock('@/lib/api', () => ({ api: {
   dataStatus: vi.fn(),
@@ -22,6 +24,8 @@ vi.mock('@/lib/api', () => ({ api: {
   preferences: vi.fn(async () => ({})),
   capabilities: vi.fn(async () => ({ capabilities: {} })),
   capabilityMatrix: vi.fn(async () => ({ capabilities: [] })),
+  marketCapabilityMatrix: vi.fn(),
+  pipelineRunMarket: vi.fn(async () => ({ job_id: 'us-test', reused: false })),
   quoteStatus: vi.fn(async () => ({})),
   quoteInterval: vi.fn(async () => ({ interval: 5 })),
 } }))
@@ -35,6 +39,17 @@ let client: QueryClient
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   sessionStorage.clear()
+  localStorage.clear()
+  vi.clearAllMocks()
+  vi.mocked(api.marketCapabilityMatrix).mockResolvedValue({
+    market: 'us', capabilities: [{
+      id: 'daily', label: '日K', desc: '历史日线', field: 'daily_data_provider',
+      default: 'tickflow', current: 'tickflow', current_display: 'TickFlow',
+      effective: 'tickflow', effective_display: 'TickFlow', usable: true, tf_available: true,
+      tf_tier: 'none', candidates: [{ name: 'tickflow', display: 'TickFlow', kind: 'builtin', available: true, status: 'ok', note: null }],
+      pending: [],
+    }],
+  })
   host = document.createElement('div')
   document.body.append(host)
   root = createRoot(host)
@@ -71,11 +86,12 @@ const busyStatus = {
   checked_at: new Date().toISOString(),
 } as unknown as DataStatus
 
-async function renderPage() {
+async function renderPage(market: Market = 'cn') {
+  storage.globalMarket.set(market)
   const errors: unknown[] = []
   const spy = vi.spyOn(console, 'error').mockImplementation((...args) => { errors.push(args) })
   await act(async () => root.render(
-    <MemoryRouter><QueryClientProvider client={client}><Data /></QueryClientProvider></MemoryRouter>,
+    <MemoryRouter><QueryClientProvider client={client}><MarketProvider><Data /></MarketProvider></QueryClientProvider></MemoryRouter>,
   ))
   await act(async () => { await new Promise(r => setTimeout(r, 60)) })
   spy.mockRestore()
@@ -126,4 +142,36 @@ it('统计后台刷新时每 2 秒重查, 完成后恢复正常轮询间隔', as
   expect(api.dataStatus).toHaveBeenCalledTimes(2)
   await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
   expect(api.dataStatus).toHaveBeenCalledTimes(2)
+})
+
+it('缺少可用日线路由时阻止美股同步提交', async () => {
+  vi.mocked(api.dataStatus).mockResolvedValue(busyStatus)
+  vi.mocked(api.marketCapabilityMatrix).mockResolvedValue({ capabilities: [] })
+  await renderPage('us')
+  const button = [...host.querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent === '美股同步')!
+  expect(host.textContent).not.toContain('后端尚未加载多市场修复')
+  expect(button.disabled).toBe(true)
+  expect(button.title).toContain('请先配置可用的当前市场日K来源')
+  await act(async () => button.click())
+  expect(api.pipelineRunMarket).not.toHaveBeenCalled()
+})
+
+it('可用的美股日线路由启用同步且数据页实时状态请求美股', async () => {
+  vi.mocked(api.dataStatus).mockResolvedValue(busyStatus)
+  await renderPage('us')
+  const button = [...host.querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent === '美股同步')!
+  expect(button.disabled).toBe(false)
+  expect(api.quoteStatus).toHaveBeenCalledWith('us')
+  expect(host.textContent).toContain('自动调度（A股）')
+  await act(async () => button.click())
+  expect(api.pipelineRunMarket).toHaveBeenCalledWith('us')
+})
+
+it('美股同步来源标签使用市场路由，而不是A股fuyao偏好', async () => {
+  vi.mocked(api.dataStatus).mockResolvedValue(busyStatus)
+  vi.mocked(api.preferences).mockResolvedValue({ daily_data_provider: 'fuyao' } as Awaited<ReturnType<typeof api.preferences>>)
+  await renderPage('us')
+  const source = host.querySelector<HTMLAnchorElement>('a[title="切换数据源"]')!
+  expect(source.textContent).toContain('TickFlow')
+  expect(source.textContent).not.toContain('fuyao')
 })

@@ -88,6 +88,11 @@ const cardCls = 'regime-panel'
 
 // ── 主组件 ────────────────────────────────────────────────
 export function Regime() {
+  const { market } = useMarket()
+  return market === 'cn' ? <RegimeCn /> : <MarketRegimePage key={market} />
+}
+
+function RegimeCn() {
   const qc = useQueryClient()
   const [range, setRange] = useState<RangePreset>('1y')
   // 视图 tab: 市场环境(状态/趋势/日历) 与 情绪周期(阶段/主线) 两组内容同页切换,
@@ -978,3 +983,5 @@ function CustomDaysModal({ current, onClose, onApply }: {
     </Modal>
   )
 }
+import { useMarket } from '@/lib/market'
+import { MarketRegimePage } from './MarketPage'

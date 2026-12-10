@@ -42,6 +42,7 @@ export interface DefaultStrategyBasicFilter {
 }
 
 export const storage = {
+  globalMarket: kv<'cn' | 'hk' | 'us'>('tf-global-market'),
   /** 查询轮询 / SSE 配置 */
   queryConfig:          kv<unknown>('tf-stocks-query-config'),
 
@@ -166,6 +167,7 @@ export const storage = {
 
   /** 策略回测最后一次成功结果和参数 */
   strategyBacktestLast: kv<{
+    market?: 'cn' | 'hk' | 'us'
     selectedStrategy: string | null
     symbols: string
     assetType?: 'stock' | 'etf'

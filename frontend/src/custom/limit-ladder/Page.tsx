@@ -1465,6 +1465,11 @@ function ExtConfigDialog({ fields, onSave, onClose }: {
 // ===== 主页面 =====
 
 export function LimitUpLadder() {
+  const { market } = useMarket()
+  return market === 'cn' ? <LimitUpLadderCn /> : <MarketStrengthPage key={market} />
+}
+
+function LimitUpLadderCn() {
   const { search } = useLocation()
   return <LimitLadderView key={search} search={search} />
 }
@@ -1485,7 +1490,7 @@ function LimitLadderView({ search }: { search: string }) {
 
   // 连板梯队封单监控规则 (type=ladder): {symbol → rule} 映射
   const { data: monitorRulesData, refetch: refetchMonitorRules } = useQuery({
-    queryKey: QK.monitorRules,
+    queryKey: QK.monitorRules(),
     queryFn: () => api.monitorRulesList(),
     staleTime: 30 * 1000,
   })
@@ -1870,3 +1875,5 @@ function LimitLadderView({ search }: { search: string }) {
     </div>
   )
 }
+import { useMarket } from '@/lib/market'
+import { MarketStrengthPage } from './MarketPage'

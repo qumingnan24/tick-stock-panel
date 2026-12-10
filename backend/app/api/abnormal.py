@@ -5,7 +5,9 @@
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Query, Request
+from typing import Literal
+
+from fastapi import APIRouter, HTTPException, Query, Request
 
 from app.services.abnormal_moves import build_intraday, build_overview
 
@@ -16,10 +18,11 @@ router = APIRouter(prefix="/api/abnormal", tags=["abnormal"])
 def abnormal_intraday(
     request: Request,
     limit: int = Query(500, ge=1, le=2000),
+    market: Literal["cn", "hk", "us"] = "cn",
 ):
     """盘中异动: 涨停/炸板/跌停翘板/跌停/新高/新低/放量 信号命中行。"""
     repo = request.app.state.repo
-    return build_intraday(repo, limit=limit)
+    return build_intraday(repo, limit=limit, market=market)
 
 
 @router.get("/overview")
@@ -27,11 +30,14 @@ def abnormal_overview(
     request: Request,
     min_closeness: float = Query(0.5, ge=0.0, le=1.0),
     limit: int = Query(200, ge=1, le=1000),
+    market: Literal["cn", "hk", "us"] = "cn",
 ):
     """异动边缘总览: 规则表 + 各窗口实时偏离 + 接近度排序。
 
     min_closeness: 0.5=观察 / 0.7=边缘 / 1.0=已触发。
     """
+    if market != "cn":
+        raise HTTPException(400, "港美股不支持A股监管偏移异动规则，请查看当前市场量价异动")
     repo = request.app.state.repo
     quote_service = getattr(request.app.state, "quote_service", None)
     return build_overview(repo, quote_service, min_closeness=min_closeness, limit=limit)

@@ -1017,14 +1017,29 @@ def compute_all(
     df: pl.DataFrame,
     instruments: pl.DataFrame | None = None,
     historical_shares: pl.DataFrame | None = None,
+    market: str = "cn",
 ) -> pl.DataFrame:
     """从 OHLCV 计算全套指标 + 信号。一站式调用。
 
     输入: symbol, date, open, high, low, close, volume, amount, raw_close
     """
+    if market in ("hk", "us") and {"float_shares", "volume"}.issubset(df.columns):
+        df = apply_historical_float_shares(df, historical_shares, today=cn_today())
+        df = df.with_columns(
+            pl.when(pl.col("float_shares") > 0)
+            .then(pl.col("volume") * 10000.0 / pl.col("float_shares"))
+            .otherwise(None).alias("turnover_rate"),
+        )
     df = compute_indicators(df)
     df = compute_signals(df)
-    if instruments is not None and not instruments.is_empty():
+    if market in ("hk", "us"):
+        df = df.with_columns(
+            pl.lit(0).cast(pl.UInt32).alias("consecutive_limit_ups"),
+            pl.lit(0).cast(pl.UInt32).alias("consecutive_limit_downs"),
+            pl.lit(None, dtype=pl.Float64).alias("limit_up_price"),
+            pl.lit(None, dtype=pl.Float64).alias("limit_down_price"),
+        )
+    elif instruments is not None and not instruments.is_empty():
         df = compute_limit_signals(df, instruments, historical_shares=historical_shares)
 
     # 清理 NaN / Inf

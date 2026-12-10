@@ -25,6 +25,7 @@ def list_alerts(
     limit: int = Query(alert_store.MAX_RECORDS, ge=1, le=alert_store.MAX_RECORDS),
     source: str | None = None,
     type: str | None = None,
+    market: str | None = None,
     ext_columns: str | None = None,
 ):
     """查询触发记录 (时间倒序)。
@@ -33,7 +34,7 @@ def list_alerts(
     每条记录附带 {configId}__{fieldName} 键 (与 watchlist/screener 一致)。
     """
     events = alert_store.list_recent(
-        _data_dir(request), days=days, limit=limit, source=source, type=type,
+        _data_dir(request), days=days, limit=limit, source=source, type=type, market=market,
     )
     if ext_columns and events:
         try:
@@ -44,15 +45,15 @@ def list_alerts(
                 events = _rows_with_ext(events, value_maps)
         except Exception:  # noqa: BLE001
             pass
-    total = alert_store.count(_data_dir(request))
+    total = alert_store.count(_data_dir(request), market=market)
     return {"alerts": events, "total": total}
 
 
 @router.delete("")
-def clear_alerts(request: Request):
-    """清空全部触发记录。"""
-    n = alert_store.clear(_data_dir(request))
-    return {"ok": True, "cleared": n}
+def clear_alerts(request: Request, market: str | None = None):
+    """清空触发记录 (不传 market 时清空全部, 与旧行为一致)。"""
+    n = alert_store.clear(_data_dir(request), market=market)
+    return {"ok": True, "cleared": n, "market": market}
 
 
 @router.delete("/{ts}")

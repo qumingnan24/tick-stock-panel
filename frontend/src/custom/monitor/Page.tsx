@@ -23,6 +23,7 @@ import { StockPreviewDialog } from '@/components/StockPreviewDialog'
 import { toNavItems, type NavItem } from '@/lib/listNav'
 import { DimensionMembersDialog, type DimensionKind, type DimensionMembersTarget } from '@/components/DimensionMembersDialog'
 import { usePreferences, useQuoteStatus } from '@/lib/useSharedQueries'
+import { marketLabel, useMarket } from '@/lib/market'
 
 const TYPE_LABEL: Record<string, string> = {
   signal: '信号', price: '价格/涨跌', market: '市场异动', strategy: '策略监控', sector: '板块监控',
@@ -119,6 +120,224 @@ function AlertExtTags({ ev, fields, onTagClick }: {
 }
 
 export function Monitor() {
+  const { market } = useMarket()
+  return market === 'cn' ? <CnMonitor /> : <ForeignMonitor market={market} />
+}
+
+/** 港美股监控中心: 股票实时价格/涨跌幅规则 + 触发记录, 规则与记录按市场隔离。 */
+function ForeignMonitor({ market }: { market: 'hk' | 'us' }) {
+  const qc = useQueryClient()
+  const [editorOpen, setEditorOpen] = useState(false)
+  const [editingRule, setEditingRule] = useState<MonitorRule | null>(null)
+  const [confirmClear, setConfirmClear] = useState(false)
+  const [confirmRuleId, setConfirmRuleId] = useState<string | null>(null)
+
+  const { data: quoteStatus } = useQuoteStatus({ poll: true, market })
+  const realtimeUnavailable = quoteStatus?.mode === 'none'
+  const rulesQuery = useQuery({
+    queryKey: QK.monitorRules(market),
+    queryFn: () => api.monitorRulesList(market),
+  })
+  const optionsQuery = useQuery({
+    queryKey: QK.monitorRuleOptions(market),
+    queryFn: () => api.monitorRuleOptions(market),
+  })
+  const alertsQuery = useQuery({
+    queryKey: QK.alerts(undefined, market),
+    queryFn: () => api.alertsList({ days: 7, limit: 500, market }),
+    refetchInterval: () => (quoteStatus?.is_trading_hours === false ? 120_000 : 10_000),
+  })
+  const rules: MonitorRule[] = rulesQuery.data?.rules ?? []
+  const events: AlertEvent[] = alertsQuery.data?.alerts ?? []
+  const fieldLabels = new Map((optionsQuery.data?.threshold_fields ?? []).map(field => [field.key, field.label] as const))
+  const label = marketLabel(market)
+
+  useEffect(() => {
+    markSeen()
+    return () => leaveMonitorPage()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  const clearMut = useMutation({
+    mutationFn: () => api.alertsClear(market),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: QK.alerts(undefined, market) })
+      setConfirmClear(false)
+    },
+  })
+  const delMut = useMutation({
+    mutationFn: (id: string) => api.monitorRuleDelete(id, market),
+    onSuccess: () => qc.invalidateQueries({ queryKey: QK.monitorRules(market) }),
+  })
+  const toggleEnabled = (rule: MonitorRule) => {
+    const { runtime_warning: _runtimeWarning, ...persisted } = rule
+    api.monitorRuleSave({ ...persisted, enabled: !rule.enabled, market }).then(() =>
+      qc.invalidateQueries({ queryKey: QK.monitorRules(market) }),
+    )
+  }
+  const handleRuleDelete = (id: string) => {
+    if (confirmRuleId === id) {
+      setConfirmRuleId(null)
+      delMut.mutate(id)
+    } else {
+      setConfirmRuleId(id)
+    }
+  }
+
+  return (
+    <div className="flex flex-col h-full">
+      <PageHeader title={`监控中心 · ${label}`} subtitle="实时价格与涨跌幅规则" />
+      {realtimeUnavailable && (
+        <div className="px-5 pb-1">
+          <div className="mx-auto flex max-w-7xl items-center gap-2.5 rounded-xl border border-warning/30 bg-warning/[0.06] px-4 py-2.5">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-warning" />
+            <span className="text-xs leading-relaxed text-secondary">
+              {label}实时行情当前不可用 — 监控与预警收不到最新价。可在数据页配置该市场数据源。
+            </span>
+            <Link to="/data" className="ml-auto shrink-0 rounded-btn bg-warning/15 px-2.5 py-1 text-[11px] font-medium text-warning hover:bg-warning/25 transition-colors">
+              前往数据源配置
+            </Link>
+          </div>
+        </div>
+      )}
+      <div className="flex-1 min-h-0 px-5 py-4">
+        <div className="mx-auto flex h-full max-w-7xl flex-col gap-4 lg:flex-row">
+          <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-surface/40 shadow-lg shadow-black/5">
+            <div className="flex items-center gap-3 border-b border-border/60 bg-surface/60 px-4 py-2.5">
+              <SectionHeader icon={BellRing} title="触发记录" />
+              <span className="text-[10px] text-muted">{alertsQuery.data?.total ?? 0} 条</span>
+              <div className="ml-auto flex items-center gap-2">
+                <button
+                  onClick={() => setConfirmClear(true)}
+                  disabled={events.length === 0}
+                  className="inline-flex items-center gap-1 rounded border border-border/60 px-2 py-1 text-[10px] text-muted transition-colors hover:border-danger/40 hover:text-danger disabled:opacity-30 cursor-pointer"
+                >
+                  <Trash2 className="h-3 w-3" />清空
+                </button>
+              </div>
+            </div>
+            {confirmClear && (
+              <div className="flex items-center gap-2 border-b border-danger/20 bg-danger/[0.06] px-4 py-2 text-[11px] text-danger">
+                确认清空当前{label}触发记录？
+                <button onClick={() => clearMut.mutate()} className="rounded bg-danger/15 px-2 py-0.5 font-medium hover:bg-danger/25 cursor-pointer">确认</button>
+                <button onClick={() => setConfirmClear(false)} className="rounded px-2 py-0.5 hover:bg-danger/10 cursor-pointer">取消</button>
+              </div>
+            )}
+            <div className="min-h-0 flex-1 overflow-auto p-3.5">
+              {alertsQuery.isLoading ? (
+                <Skeleton h="h-16" rounded="rounded-card" />
+              ) : events.length === 0 ? (
+                <EmptyState title="暂无触发记录" hint={`规则命中后，${label}提醒会显示在这里`} />
+              ) : (
+                <div className="space-y-2">
+                  {events.map((ev, i) => {
+                    const sev = SEVERITY_CONFIG[ev.severity ?? 'info'] ?? SEVERITY_CONFIG.info
+                    return (
+                      <div key={`${ev.ts}-${i}`} className="relative overflow-hidden rounded-md border border-border/40 bg-surface/60 py-1.5 pl-2.5 pr-2">
+                        <div className={cn('absolute left-0 top-0 h-full w-0.5', sev.bar)} />
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-mono text-[10px] font-medium text-foreground/80">{ev.symbol}</span>
+                          {ev.name && <span className="max-w-[6rem] truncate text-[10px] text-secondary">{ev.name}</span>}
+                          <span className="flex-1" />
+                          {ev.price != null && <span className="text-[10px] font-mono text-foreground/60">{fmtPrice(ev.price)}</span>}
+                          {ev.change_pct != null && (
+                            <span className={cn('w-12 text-right text-[10px] font-mono font-medium', priceColorClass(ev.change_pct))}>{fmtPct(ev.change_pct)}</span>
+                          )}
+                        </div>
+                        <div className="mt-0.5 flex items-center gap-1.5">
+                          <span className="min-w-0 truncate text-[11px] text-secondary">{ev.message}</span>
+                          <span className="ml-auto shrink-0 font-mono text-[8px] text-muted/50">
+                            {ev.ts ? new Date(ev.ts).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : ''}
+                          </span>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+          </section>
+          <section className="flex min-h-0 w-full flex-col overflow-hidden rounded-xl border border-border bg-surface/40 shadow-lg shadow-black/5 lg:w-96">
+            <div className="flex items-center gap-3 border-b border-border/60 bg-surface/60 px-4 py-2.5">
+              <SectionHeader icon={ListChecks} title="监控规则" />
+              <span className="text-[10px] text-muted">{rules.length} 条</span>
+              <button
+                onClick={() => { setEditingRule(null); setEditorOpen(true) }}
+                className="ml-auto inline-flex items-center gap-1 rounded-btn bg-accent/15 px-2.5 py-1 text-[11px] font-medium text-accent hover:bg-accent/25 transition-colors cursor-pointer"
+              >
+                <Plus className="h-3.5 w-3.5" />新建规则
+              </button>
+            </div>
+            <div className="min-h-0 flex-1 overflow-auto p-3.5">
+              {rulesQuery.isLoading ? (
+                <Skeleton h="h-16" rounded="rounded-card" />
+              ) : rulesQuery.isError ? (
+                <ErrorState title="规则加载失败" hint="请稍后重试" />
+              ) : rules.length === 0 ? (
+                <EmptyState title="暂无监控规则" hint={`新建${label}价格/涨跌幅规则后，后台会在开市时段持续评估`} />
+              ) : (
+                <div className="space-y-2">
+                  {rules.map(rule => (
+                    <div key={rule.id} className="rounded-md border border-border/40 bg-surface/60 p-2.5">
+                      <div className="flex items-center gap-2">
+                        <span className="min-w-0 truncate text-[11px] font-medium">{rule.name}</span>
+                        <span className={cn('shrink-0 rounded px-1 py-px text-[9px]', SOURCE_BADGE_STYLE.price)}>{TYPE_LABEL.price}</span>
+                        <span className="ml-auto shrink-0">
+                          <button
+                            aria-label={rule.enabled ? '停用规则' : '启用规则'}
+                            onClick={() => toggleEnabled(rule)}
+                            className={cn('h-4 w-7 rounded-full border transition-colors cursor-pointer', rule.enabled ? 'border-accent/40 bg-accent/30' : 'border-border bg-elevated')}
+                          >
+                            <span className={cn('block h-3 w-3 rounded-full transition-transform', rule.enabled ? 'translate-x-3 bg-accent' : 'translate-x-0.5 bg-muted')} />
+                          </button>
+                        </span>
+                        <button
+                          onClick={() => { setEditingRule(rule); setEditorOpen(true) }}
+                          title="编辑规则"
+                          className="rounded p-1 text-muted hover:text-accent hover:bg-accent/10 cursor-pointer"
+                        >
+                          <Settings2 className="h-3 w-3" />
+                        </button>
+                        <button
+                          onClick={() => handleRuleDelete(rule.id)}
+                          title={confirmRuleId === rule.id ? '再次点击确认删除' : '删除规则'}
+                          className={cn('rounded p-1 cursor-pointer', confirmRuleId === rule.id ? 'bg-danger/15 text-danger' : 'text-muted hover:text-danger hover:bg-danger/10')}
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                        {rule.symbols.map(sym => <span key={sym} className="rounded bg-elevated px-1 py-px font-mono text-[9px] text-secondary">{sym}</span>)}
+                        {rule.scope === 'watchlist_group' && <span className="rounded bg-elevated px-1 py-px text-[9px] text-secondary">自选分组</span>}
+                      </div>
+                      <div className="mt-1 text-[10px] text-muted">
+                        {rule.conditions.map((cond, i) => (
+                          <span key={i}>{i > 0 && <span className="mx-0.5">{rule.logic === 'and' ? '且' : '或'}</span>}
+                            {fieldLabels.get(cond.field) ?? cond.field} {cond.op} {cond.value}
+                          </span>
+                        ))}
+                      </div>
+                      {rule.runtime_warning && <div className="mt-1 flex items-center gap-1 text-[10px] text-warning"><AlertTriangle className="h-3 w-3 shrink-0" />{rule.runtime_warning}</div>}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </section>
+        </div>
+      </div>
+      <RuleEditorDialog
+        open={editorOpen}
+        rule={editingRule}
+        preset={{ market, type: 'price', scope: 'symbols' }}
+        market={market}
+        onClose={() => { setEditorOpen(false); setEditingRule(null) }}
+      />
+    </div>
+  )
+}
+
+function CnMonitor() {
   const qc = useQueryClient()
   const [editorOpen, setEditorOpen] = useState(false)
   const [editingRule, setEditingRule] = useState<MonitorRule | null>(null)
@@ -172,7 +391,7 @@ export function Monitor() {
   const total = alertsQuery.data?.total ?? 0
 
   // 规则个数
-  const rulesQuery = useQuery({ queryKey: QK.monitorRules, queryFn: api.monitorRulesList })
+  const rulesQuery = useQuery({ queryKey: QK.monitorRules('cn'), queryFn: () => api.monitorRulesList('cn') })
   const rulesCount = rulesQuery.data?.rules.length ?? 0
 
   // 清除全部规则 (逐条删除)
@@ -182,7 +401,7 @@ export function Monitor() {
       await Promise.all(rules.map(r => api.monitorRuleDelete(r.id)))
     },
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: QK.monitorRules })
+      qc.invalidateQueries({ queryKey: QK.monitorRules('cn') })
       setConfirmClearRules(false)
     },
   })
@@ -764,13 +983,13 @@ function RulesList({ rulesQuery, onEdit }: {
   )
 
   const del = useMutation({
-    mutationFn: api.monitorRuleDelete,
-    onSuccess: () => qc.invalidateQueries({ queryKey: QK.monitorRules }),
+    mutationFn: (id: string) => api.monitorRuleDelete(id),
+    onSuccess: () => qc.invalidateQueries({ queryKey: QK.monitorRules('cn') }),
   })
   const toggleEnabled = (rule: MonitorRule) => {
     const { runtime_warning: _runtimeWarning, ...persistedRule } = rule
     api.monitorRuleSave({ ...persistedRule, enabled: !rule.enabled }).then(() =>
-      qc.invalidateQueries({ queryKey: QK.monitorRules }),
+      qc.invalidateQueries({ queryKey: QK.monitorRules('cn') }),
     )
   }
 
@@ -1034,10 +1253,11 @@ function RulesList({ rulesQuery, onEdit }: {
 }
 
 // ── 规则编辑对话框 ────────────────────────────────────
-function RuleEditorDialog({ open, rule, preset, onClose }: {
+function RuleEditorDialog({ open, rule, preset, market = 'cn', onClose }: {
   open: boolean
   rule: MonitorRule | null
   preset?: Partial<MonitorRule> | null
+  market?: MonitorRule['market']
   onClose: () => void
 }) {
   const backdrop = useDialogBackdrop(onClose)
@@ -1062,6 +1282,7 @@ function RuleEditorDialog({ open, rule, preset, onClose }: {
             <RuleEditor
               rule={rule}
               preset={preset ?? undefined}
+              market={market}
               onClose={onClose}
               onSaved={onClose}
             />

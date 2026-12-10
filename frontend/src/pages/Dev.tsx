@@ -217,7 +217,7 @@ function SeedPanel() {
     mutationFn: () => api.monitorRuleSeed(),
     onSuccess: (data) => {
       setMsg(`已生成 ${data.generated} 条监控规则`)
-      qc.invalidateQueries({ queryKey: QK.monitorRules })
+      qc.invalidateQueries({ queryKey: QK.monitorRules() })
       setTimeout(() => setMsg(''), 4000)
     },
     onError: () => {

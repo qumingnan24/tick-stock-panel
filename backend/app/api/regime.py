@@ -53,10 +53,11 @@ def regime_history(
     start: date | None = Query(None),
     end: date | None = Query(None),
     limit: int = Query(120, ge=1, le=1000),
+    market: str = "cn",
 ):
     """历史环境时序(含状态/指标)。默认最近 N 天。"""
     global _cache, _cache_ts
-    cache_key = f"hist|{start}|{end}|{limit}"
+    cache_key = f"hist|{market}|{start}|{end}|{limit}"
     with _cache_lock:
         if (
             _cache is not None
@@ -65,7 +66,7 @@ def regime_history(
         ):
             return _cache["data"]
 
-    df = regime_builder.load_regime_history(_data_dir(request))
+    df = _market_history(request, market)
     if df.is_empty():
         result: dict = {"rows": [], "total": 0}
     else:
@@ -96,9 +97,9 @@ def pl_col_date(df, op: str, value: date):
 
 
 @router.get("/latest")
-def regime_latest(request: Request):
+def regime_latest(request: Request, market: str = "cn"):
     """最新一日环境(轻量)。"""
-    df = regime_builder.load_regime_history(_data_dir(request))
+    df = _market_history(request, market)
     if df.is_empty():
         return {"row": None}
     latest = df.sort("date", descending=True).head(1)
@@ -110,9 +111,10 @@ def regime_latest(request: Request):
 def regime_states(
     request: Request,
     days: int = Query(60, ge=1, le=1000),
+    market: str = "cn",
 ):
     """状态分布统计(各状态天数/占比)。"""
-    df = regime_builder.load_regime_history(_data_dir(request))
+    df = _market_history(request, market)
     if df.is_empty():
         return {"distribution": [], "days": 0}
     df = df.sort("date", descending=True).head(days)
@@ -131,13 +133,17 @@ def regime_states(
 
 
 @router.get("/coverage")
-def regime_coverage(request: Request):
+def regime_coverage(request: Request, market: str = "cn"):
     """regime 数据覆盖元信息(供数据画像)。"""
+    if market != "cn":
+        frame = _market_history(request, market)
+        return {"rows": frame.height, "earliest_date": str(frame["date"].min()) if not frame.is_empty() else None,
+                "latest_date": str(frame["date"].max()) if not frame.is_empty() else None}
     return regime_builder.get_regime_coverage(_data_dir(request))
 
 
 @router.post("/recompute")
-def regime_recompute(request: Request, start: date | None = None, end: date | None = None):
+def regime_recompute(request: Request, start: date | None = None, end: date | None = None, market: str = "cn"):
     """手动触发重算(全量或指定区间)。管理员操作。
 
     - 不传 start: 强制全量重算(enriched 最早日 ~ 今天), 覆盖所有已有行。
@@ -148,6 +154,14 @@ def regime_recompute(request: Request, start: date | None = None, end: date | No
       (概念+行业, 概念成分为当前快照回看历史, 早年有归属漂移)。
     """
     repo = request.app.state.repo
+    if market != "cn":
+        from app.services.heavy_job_limiter import shared_heavy_job_limiter
+        from app.services.market_regime import recompute
+
+        with shared_heavy_job_limiter.slot("exclusive"):
+            frame = recompute(repo, market, start, end)
+        invalidate_regime_cache()
+        return {"ok": True, "computed": frame.height}
     data_dir = _data_dir(request)
     end = end or cn_today()
     if start is None:
@@ -358,3 +372,9 @@ def regime_mainline(
         "membership_note": MEMBERSHIP_NOTE,
         "filter": filter_cfg,
     }
+def _market_history(request: Request, market: str):
+    from app.markets import get_market
+    from app.services.market_regime import load_history
+
+    get_market(market)
+    return regime_builder.load_regime_history(_data_dir(request)) if market == "cn" else load_history(_data_dir(request), market)

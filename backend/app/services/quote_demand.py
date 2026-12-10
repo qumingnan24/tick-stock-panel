@@ -10,7 +10,7 @@ from pathlib import Path
 from app.services import watchlist
 
 LEASE_SECONDS = 90
-_SYMBOL = re.compile(r"\d{6}\.(SH|SZ|BJ)\Z")
+_SYMBOL = re.compile(r"(?:\d{6}\.(?:SH|SZ|BJ)|\d{5}\.HK|[A-Z][A-Z0-9.-]{0,19}\.US)\Z")
 logger = logging.getLogger(__name__)
 
 
@@ -19,27 +19,42 @@ class QuoteDemand:
         self._lock = threading.Lock()
         self._leases: dict[str, tuple[float, frozenset[str]]] = {}
         self._watchlist: tuple[tuple, frozenset[str]] | None = None
+        self._market_leases: dict[str, tuple[float, str]] = {}
 
     def _expire(self, now: float) -> None:
         self._leases = {k: v for k, v in self._leases.items() if v[0] > now}
+        self._market_leases = {key: value for key, value in self._market_leases.items() if value[0] > now}
 
-    def subscribe(self, client_id: str, symbols: list[str]) -> None:
+    def subscribe(self, client_id: str, symbols: list[str], market: str | None = None) -> None:
         wanted = frozenset(s.strip().upper() for s in symbols)
         if len(symbols) > 64 or any(not _SYMBOL.fullmatch(s) for s in wanted):
-            raise ValueError("最多订阅 64 个有效标的代码（如 000985.SH）")
+            raise ValueError("最多订阅 64 个有效标的代码（如 000985.SH、00700.HK、SNDK.US）")
+        if market is not None and market not in {"cn", "hk", "us"}:
+            raise ValueError("无效市场")
         with self._lock:
             now = time.monotonic()
             self._expire(now)
-            if wanted:
+            if wanted or market:
                 if client_id not in self._leases and len(self._leases) >= 512:
                     raise ValueError("实时订阅窗口过多，请稍后重试")
                 self._leases[client_id] = (now + LEASE_SECONDS, wanted)
+                if market:
+                    self._market_leases[client_id] = (now + LEASE_SECONDS, market)
+                else:
+                    self._market_leases.pop(client_id, None)
             else:
                 self._leases.pop(client_id, None)
+                self._market_leases.pop(client_id, None)
 
     def unsubscribe(self, client_id: str) -> None:
         with self._lock:
             self._leases.pop(client_id, None)
+            self._market_leases.pop(client_id, None)
+
+    def markets(self) -> set[str]:
+        with self._lock:
+            self._expire(time.monotonic())
+            return {value[1] for value in self._market_leases.values()}
 
     def symbols(self, data_dir: Path) -> set[str]:
         now = time.monotonic()

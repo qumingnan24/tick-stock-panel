@@ -29,8 +29,10 @@ export function extendDailyTail(
   const patched: Record<string, KlineRow[]> = {}
   for (const [symbol, rows] of Object.entries(base)) {
     const live = liveBySymbol.get(symbol)
+    const upper = symbol.toUpperCase()
+    const market = upper.endsWith('.US') ? 'us' : upper.endsWith('.HK') ? 'hk' : 'cn'
     if (live?.quote_freshness && ['stale', 'delayed', 'unknown', 'missing'].includes(
-      advanceQuoteFreshness(live.quote_freshness, Date.now() - live.quote_freshness.checked_at).state,
+      advanceQuoteFreshness(live.quote_freshness, Date.now() - live.quote_freshness.checked_at, market).state,
     )) { patched[symbol] = rows; continue }
     // 新后端给出逐行日期；旧后端仅按资产日期回退，不能使用混合列表的全局最旧日。
     const asset = (live?.asset_type ?? 'stock') as keyof TailExtendQuoteDates

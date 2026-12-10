@@ -1,7 +1,12 @@
 import type { QuoteFreshness } from './api'
 
 /** Advance the server's live verdict without requests, including a silent SSE outage. */
-export function advanceQuoteFreshness(info: QuoteFreshness, elapsedMs: number): QuoteFreshness {
+export function advanceQuoteFreshness(
+  info: QuoteFreshness,
+  elapsedMs: number,
+  market: 'cn' | 'hk' | 'us' = 'cn',
+): QuoteFreshness {
+  if (market !== 'cn') return info
   if (info.state !== 'live' && info.state !== 'delayed') return info
   const nowMs = info.checked_at + Math.max(0, elapsedMs)
   const wall = new Date(nowMs + 8 * 3600_000)

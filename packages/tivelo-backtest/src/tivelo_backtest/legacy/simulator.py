@@ -99,6 +99,10 @@ class MatcherConfig:
     fees_pct: float = 0.0002
     commission_pct: float | None = None
     stamp_tax_pct: float | None = None
+    stamp_tax_double_sided: bool = False
+    market: str = "cn"
+    lot_size: int = 100
+    t_plus: int = 1
     slippage_bps: float = 5.0
     stop_loss_pct: float | None = None
     take_profit_pct: float | None = None
@@ -142,7 +146,8 @@ class MatcherConfig:
 
     def buy_cost_pct(self) -> float:
         # 买入腿: 佣金 + 滑点。
-        return self._commission_pct() + self.slippage_bps / 10000.0
+        stamp = (self.stamp_tax_pct or 0.) if self.stamp_tax_double_sided else 0.
+        return self._commission_pct() + stamp + self.slippage_bps / 10000.0
 
     def sell_cost_pct(self) -> float:
         # 卖出腿: 佣金 + 印花税 + 滑点。印花税未设时为 0 (向后兼容)。
@@ -667,7 +672,7 @@ class LegacySimulator:
                 if override is not None
                 else _refill(time_id, asset_id, "sell", float(exit_prices[time_id, asset_id]))
             )
-            shares = 100.0
+            shares = float(config.lot_size)
             entry_scale = matrix.scale_at(pos["entry_time"], asset_id)
             entry_value = round(shares * (pos["entry_price"] / entry_scale) * (1 + buy_cost_pct), 2)
             exit_value = round((shares / entry_scale) * exit_price * (1 - sell_cost_pct), 2)
@@ -1156,7 +1161,7 @@ class LegacySimulator:
                 exit_price = float(exit_price_override)
             else:
                 exit_price = _refill_price(idx, "sell", float(exit_prices[idx]))
-            shares = 100.0
+            shares = float(config.lot_size)
             entry_value = round(shares * float(pos["entry_price"]) * (1 + buy_cost_pct), 2)
             exit_value = round(shares * exit_price * (1 - sell_cost_pct), 2)
             pnl_amount = round(exit_value - entry_value, 2)
@@ -1652,7 +1657,7 @@ class LegacySimulator:
                     pnl_pct=round(float(pnl_pct), 6),
                     duration=int(pos["hold_days"]),
                     exit_reason=reason,
-                    shares=round(float(pos["lots"]) * 100, 4),
+                    shares=round(float(pos["lots"]) * config.lot_size, 4),
                     lots=round(float(pos["lots"]), 2),
                     position_pct=round(float(pos["position_pct"]), 6),
                     entry_value=round(float(pos["entry_value"]), 2),
@@ -1901,9 +1906,9 @@ class LegacySimulator:
                                 # The daily matrix stores float32. Restore the exchange tick
                                 # before flooring a cash allocation exactly equal to one lot.
                                 fill_price = round(fill_price, 3)
-                            lot_cost = fill_price * 100 * (1 + buy_cost_pct)
+                            lot_cost = fill_price * config.lot_size * (1 + buy_cost_pct)
                             lots = np.floor(allocation / lot_cost)
-                            shares = lots * 100 / scale
+                            shares = lots * config.lot_size / scale
                             entry_value = round(lots * lot_cost, 2)
                             if shares <= 0:
                                 _count("buy_lot_size")
@@ -1949,7 +1954,7 @@ class LegacySimulator:
                 if _valid_price(high_price) and not (
                     config.entry_fill == "close_t"
                     and not _intraday_entry(time_id, asset_id)
-                    and pos["entry_date"] == date_text
+                    and config.t_plus > 0 and pos["entry_date"] == date_text
                 ):
                     pos["max_high"] = max(float(pos["max_high"]), high_price)
             valid_closes = np.isfinite(matrix.close[time_id]) & (matrix.close[time_id] > 0)
@@ -2434,7 +2439,7 @@ class LegacySimulator:
                 pos = positions.get(sym)
                 if pos is None or pos.get("pending_exit_reason"):
                     continue
-                if pos.get("entry_date") == d_str:
+                if config.t_plus > 0 and pos.get("entry_date") == d_str:
                     continue
                 idx = row_by_symbol.get(sym)
                 if idx is None or pos["entry_price"] <= 0:
@@ -2592,7 +2597,7 @@ class LegacySimulator:
                     _count("buy_exposure")
                     continue
                 entry_price = _refill_price(idx, "buy", float(entry_prices[idx]))
-                shares = np.floor(allocation / (entry_price * (1 + buy_cost_pct)) / 100) * 100
+                shares = np.floor(allocation / (entry_price * (1 + buy_cost_pct)) / config.lot_size) * config.lot_size
                 entry_value = round(shares * entry_price * (1 + buy_cost_pct), 2)
                 if shares <= 0:
                     _count("buy_lot_size")
@@ -2614,7 +2619,7 @@ class LegacySimulator:
                     "entry_price": entry_price,
                     "entry_value": entry_value,
                     "shares": shares,
-                    "lots": shares / 100,
+                    "lots": shares / config.lot_size,
                     "position_pct": entry_value / account_equity_before_buy
                     if account_equity_before_buy > 0
                     else 0.0,
@@ -2667,7 +2672,7 @@ class LegacySimulator:
                     # 移动止损峰值。
                     if _valid_price(hi) and not (
                         config.entry_fill == "close_t"
-                        and pos["entry_date"] == str(d_str)[:10]
+                        and config.t_plus > 0 and pos["entry_date"] == str(d_str)[:10]
                     ):
                         pos["max_high"] = max(float(pos.get("max_high", pos["entry_price"])), hi)
 

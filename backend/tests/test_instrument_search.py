@@ -19,7 +19,7 @@ class _FakeRepo:
         self.store = types.SimpleNamespace(data_dir="data")
         self._by_asset = by_asset
 
-    def get_instruments_asset(self, asset_type: str) -> pl.DataFrame:
+    def get_instruments_asset(self, asset_type: str, market: str = "cn") -> pl.DataFrame:
         return self._by_asset.get(asset_type, pl.DataFrame())
 
 

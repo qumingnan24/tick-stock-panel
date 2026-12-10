@@ -21,7 +21,7 @@ beforeEach(() => {
   document.body.appendChild(host)
   root = createRoot(host)
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  vi.spyOn(api, 'monitorRulesList').mockResolvedValue({ rules: [rule] })
+  vi.spyOn(api, 'monitorRulesList').mockResolvedValue({ rules: [rule], market: 'cn' })
   vi.spyOn(api, 'stockAnalysisLevels').mockResolvedValue({ close: 0.800, levels: {} } as Awaited<ReturnType<typeof api.stockAnalysisLevels>>)
 })
 afterEach(async () => {
@@ -34,6 +34,14 @@ afterEach(async () => {
 async function render(assetType: 'stock' | 'etf' = 'etf') {
   await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter>
     <PriceAlertDialog symbol={assetType === 'etf' ? '159558.SZ' : '600000.SH'} name="测试" assetType={assetType}
+      initialTarget={0.827} initialCurrentPrice={0.800} onClose={() => {}} />
+  </MemoryRouter></QueryClientProvider>))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+}
+
+async function renderSymbol(symbol: string, assetType: 'stock' | 'etf' = 'stock') {
+  await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter>
+    <PriceAlertDialog symbol={symbol} name="测试" assetType={assetType}
       initialTarget={0.827} initialCurrentPrice={0.800} onClose={() => {}} />
   </MemoryRouter></QueryClientProvider>))
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
@@ -69,4 +77,19 @@ it('已有 ETF 价格提醒显示三位, 股票仍为分位输入', async () => 
 it('图中提醒标签使用规则资产类型并保留原始目标价格', () => {
   expect(buildMonitorPriceLines([rule], '159558.SZ')[0]).toMatchObject({ value: 0.828, label: '上穿 0.828' })
   expect(buildMonitorPriceLines([{ ...rule, asset_type: 'stock' }], '159558.SZ')[0]).toMatchObject({ value: 0.828, label: '上穿 0.83' })
+})
+
+it('美股点位提醒携带市场并保存 raw_close 原价条件', async () => {
+  vi.spyOn(api, 'monitorRulesList').mockResolvedValue({ rules: [], market: 'us' })
+  const save = vi.spyOn(api, 'monitorRuleSave').mockResolvedValue({ ok: true, rule })
+  await renderSymbol('AAPL.US')
+  expect(api.monitorRulesList).toHaveBeenCalledWith('us')
+  const create = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('创建提醒'))!
+  expect(create.disabled).toBe(false)
+  await act(async () => create.click())
+  expect(save).toHaveBeenCalledWith(expect.objectContaining({
+    market: 'us',
+    asset_type: 'stock',
+    conditions: [{ field: 'raw_close', op: '>=', value: 0.83 }],
+  }))
 })

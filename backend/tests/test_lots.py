@@ -83,6 +83,23 @@ def test_lot_to_rules_optional_parts():
     assert price is None and date_rule is not None
 
 
+def test_lot_to_rules_foreign_market_uses_raw_close():
+    """美股批次: 规则带 market=us, 价格条件用 raw_close (实时原价), 通过校验。"""
+    price, date_rule = lots_domain.lot_to_rules(_lot(symbol="NVDA.US", cost_price=100, target_pct=35, stop_pct=10))
+    assert price is not None and price["market"] == "us"
+    assert price["conditions"] == [
+        {"field": "raw_close", "op": ">=", "value": 135.0},
+        {"field": "raw_close", "op": "<=", "value": 90.0},
+    ]
+    monitor_rules.validate(price)
+    assert date_rule is not None and date_rule["market"] == "us"
+    monitor_rules.validate(date_rule)
+    # 港股同样
+    price_hk, _ = lots_domain.lot_to_rules(_lot(symbol="00700.HK", cost_price=500, target_pct=10, stop_pct=5))
+    assert price_hk is not None and price_hk["market"] == "hk"
+    monitor_rules.validate(price_hk)
+
+
 def test_validate_lot_rules_and_errors():
     lots_domain.validate_lot(lots_domain.normalize_lot(_lot()))
     for overrides in (
@@ -90,7 +107,6 @@ def test_validate_lot_rules_and_errors():
         {"cost_price": 0},
         {"qty": -1},
         {"target_pct": -1},
-        {"stop_pct": -1},
         {"lead_days": -1},
         {"remind_date": "2026/09/01"},
         {"buy_date": "bad"},
@@ -98,13 +114,118 @@ def test_validate_lot_rules_and_errors():
     ):
         with pytest.raises(ValueError):
             lots_domain.validate_lot({**_lot(), **overrides})
+    # 止跌价高于成本价 → 负的止损% (锁盈/回撤保护线), 合法
+    lots_domain.validate_lot({**_lot(), "stop_pct": -5})
+
+
+def test_lot_to_rules_stop_above_cost_protection_line():
+    """止跌价高于成本价 → 负的止损%: 触发价高于成本, 消息标注锁盈, 规则校验通过。"""
+    price, _ = lots_domain.lot_to_rules(_lot(target_pct=0, stop_pct=-5))
+    assert price is not None
+    assert price["conditions"] == [{"field": "close", "op": "<=", "value": 1575.0}]  # 1500 × 1.05
+    assert "锁盈5%" in price["message"]
+    monitor_rules.validate(price)
+
+
+def test_validate_lot_fee_fields():
+    """手续费字段: 固定费用非负有限, 卖出笔数非负整数, 变动手续费暂拒绝。"""
+    for overrides in (
+        {"buy_fee": -1},
+        {"sell_fee": -1},
+        {"buy_fee": float("inf")},
+        {"sell_count": -1},
+        {"sell_count": 1.5},
+        {"fee_mode": "variable"},
+        {"fee_mode": "percent"},
+    ):
+        with pytest.raises(ValueError):
+            lots_domain.validate_lot({**_lot(), **overrides})
+    lots_domain.validate_lot({**_lot(), "fee_mode": "fixed", "buy_fee": 2, "sell_fee": 2, "sell_count": 2})
+
+
+def test_validate_lot_level_modes():
+    """止盈/止损输入口径: 仅接受 pct / price, 非法值拒绝; 默认百分比。"""
+    for overrides in ({"target_mode": "percent"}, {"target_mode": ""}, {"stop_mode": "price2"}, {"stop_mode": "fixed"}):
+        with pytest.raises(ValueError):
+            lots_domain.validate_lot({**_lot(), **overrides})
+    lots_domain.validate_lot({**_lot(), "target_mode": "price", "stop_mode": "pct"})
+    lots_domain.validate_lot({**_lot(), "target_mode": "pct", "stop_mode": "price"})
+
+
+def test_validate_lot_fee_records():
+    """交易手续费记录: 每笔类型 buy/sell, 金额非负有限, 日期 YYYY-MM-DD。"""
+    rec = {"id": "fee_1", "kind": "buy", "amount": 2, "date": None, "note": None}
+    lots_domain.validate_lot({**_lot(), "fee_records": [rec, {**rec, "id": "fee_2", "kind": "sell"}]})
+    for bad in (
+        "not-list",
+        [{"kind": "hold", "amount": 2}],
+        [{"kind": "buy", "amount": -1}],
+        [{"kind": "buy", "amount": float("nan")}],
+        [{"kind": "buy", "amount": 2, "date": "2026/1/1"}],
+    ):
+        with pytest.raises(ValueError):
+            lots_domain.validate_lot({**_lot(), "fee_records": bad})
 
 
 def test_normalize_lot_defaults():
     n = lots_domain.normalize_lot({"id": "lot_x", "symbol": "600519.SH", "cost_price": 10})
     assert n["qty"] == 0 and n["lead_days"] == 1
+    assert n["fee_mode"] == "fixed" and n["buy_fee"] == 0 and n["sell_fee"] == 0 and n["sell_count"] == 0
+    assert n["target_mode"] == "pct" and n["stop_mode"] == "pct"
+    assert n["fee_records"] == []
     assert n["created_at"]
     assert n["symbol"] == "600519.SH"
+
+
+def test_normalize_lot_migrates_legacy_fee_fields():
+    """旧标量字段迁移为一笔买入 + N 笔卖出记录 (每笔固定金额)。"""
+    n = lots_domain.normalize_lot({**_lot(), "buy_fee": 2, "sell_fee": 2, "sell_count": 2})
+    kinds = [r["kind"] for r in n["fee_records"]]
+    assert kinds == ["buy", "sell", "sell"]
+    assert all(r["amount"] == 2 for r in n["fee_records"])
+    assert lots_domain.lot_fees(n) == 6
+
+
+def test_net_pnl_fee_records():
+    """盈亏 = 未实现 (现价×持仓) + 已实现 (卖出成交价) − 每笔手续费记录之和。"""
+    lot = {**_lot(), "cost_price": 100, "qty": 3, "fee_records": [
+        {"id": "f1", "kind": "buy", "amount": 2, "qty": 3, "price": None, "date": None},
+    ]}
+    assert lots_domain.holding_qty(lot) == 6                            # 初始3 + 加仓3
+    assert lots_domain.net_pnl(lot, 105) == 30 - 2
+    lot["fee_records"].append({"id": "f2", "kind": "sell", "amount": 2, "qty": 1, "price": 110, "date": None})
+    assert lots_domain.holding_qty(lot) == 5
+    # 未实现 5股×5=25 + 已实现 (110−100)×1=10 − 手续费4 = 31
+    assert lots_domain.net_pnl(lot, 105) == 31
+    lot["fee_records"].append({"id": "f3", "kind": "sell", "amount": 2, "qty": 2, "price": 108, "date": None})
+    assert lots_domain.holding_qty(lot) == 3
+    # 未实现 3股×5=15 + 已实现 10+16=26 − 手续费6 = 35
+    assert lots_domain.net_pnl(lot, 105) == 35
+    assert lots_domain.net_pnl(lot, None) is None
+
+
+def test_net_pnl_realized_after_clear():
+    """全部卖出后 (持仓为 0) 仍返回已实现合计; 未建仓才返回 None。"""
+    lot = {**_lot(), "cost_price": 100, "qty": 3, "fee_records": [
+        {"id": "f1", "kind": "sell", "amount": 2, "qty": 3, "price": 110, "date": None},
+    ]}
+    assert lots_domain.holding_qty(lot) == 0
+    assert lots_domain.net_pnl(lot, 105) == (110 - 100) * 3 - 2         # 已实现 30 − 手续费 2
+    assert lots_domain.net_pnl({**lot, "qty": 0, "fee_records": []}, 105) is None
+
+
+def test_validate_lot_rejects_oversell():
+    """卖出股数合计不能超过 初始数量 + 累计买入。"""
+    lot = {**_lot(), "qty": 3, "fee_records": [
+        {"id": "f1", "kind": "sell", "amount": 2, "qty": 2},
+        {"id": "f2", "kind": "sell", "amount": 2, "qty": 2},
+    ]}
+    with pytest.raises(ValueError, match="不能超过持仓数量"):
+        lots_domain.validate_lot(lot)
+    lots_domain.validate_lot({**lot, "fee_records": [
+        {"id": "f1", "kind": "buy", "amount": 2, "qty": 1},
+        {"id": "f2", "kind": "sell", "amount": 2, "qty": 4},
+    ]})
 
 
 # ── sync_lot 一致性 (校验先行 / 级联 / 单次重载) ─────────

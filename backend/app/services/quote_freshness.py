@@ -5,6 +5,7 @@ import math
 from datetime import datetime, time
 
 from app.market_time import CN_TZ, cn_now
+from app.markets import market_now, market_of
 from app.services import trading_day
 
 
@@ -27,6 +28,10 @@ class QuoteFreshness:
 
     def describe(self, row: dict | None, *, historical: bool = False) -> dict:
         row = row or {}
+        symbol = str(row.get("symbol") or "")
+        market = market_of(symbol) if symbol else "cn"
+        foreign = market in ("hk", "us")
+        local_now = market_now(market, self.now) if foreign else None
         data_date = str(row.get("date") or "")[:10] or None
         stamp = row.get("quote_ts", row.get("timestamp"))
         quote_dt = None
@@ -35,7 +40,10 @@ class QuoteFreshness:
             if not math.isfinite(stamp) or stamp <= 0:
                 raise ValueError
             quote_dt = datetime.fromtimestamp(stamp / 1000, CN_TZ)
-            data_date = quote_dt.date().isoformat()
+            data_date = (
+                quote_dt.astimezone(local_now.tzinfo).date().isoformat()
+                if foreign and local_now else quote_dt.date().isoformat()
+            )
         except (TypeError, ValueError, OverflowError, OSError):
             stamp = None
         out = {"data_date": data_date, "quote_ts": stamp,
@@ -53,6 +61,11 @@ class QuoteFreshness:
             return result("missing", "暂无可用行情，请检查数据源或稍后重试")
         if quote_dt and quote_dt > self.now.replace(microsecond=0) and (quote_dt - self.now).total_seconds() > 60:
             return result("unknown", "行情时间异常，请检查数据源时间")
+        if foreign and local_now:
+            return self._describe_foreign(
+                market, row, out, data_date, stamp,
+                local_now=local_now, historical=historical,
+            )
         today, clock = self.now.date(), self.now.time()
         trading = self.trading is not False and self.now.weekday() < 5
         if historical or not trading or clock < time(9, 30):
@@ -71,6 +84,57 @@ class QuoteFreshness:
             return result("unknown", "当日数据缺少行情时间，无法确认实时性")
         active = clock < time(11, 30) or time(13) <= clock < time(15)
         reference = self.now if active else datetime.combine(today, time(11, 30) if clock < time(13) else time(15), CN_TZ)
+        if reference.timestamp() * 1000 - stamp > self.max_age_ms:
+            return result("delayed", "行情更新延迟，保留最近有效数据，请检查数据源与连接")
+        return result("live", "实时行情") if active else result("historical", "休盘行情，按最后有效时间显示")
+
+    def _describe_foreign(self, market: str, row: dict, out: dict, data_date: str | None,
+                          stamp: float | None, *, local_now: datetime,
+                          historical: bool = False) -> dict:
+        from datetime import date, timedelta
+
+        def result(state, message):
+            return {**out, "state": state, "message": message}
+
+        if historical:
+            return result("historical", "历史行情，按实际数据日期显示")
+
+        def prev_weekday(day: date) -> date:
+            day -= timedelta(days=1)
+            while day.weekday() >= 5:
+                day -= timedelta(days=1)
+            return day
+
+        local_today = local_now.date()
+        local_clock = local_now.time()
+        session_open, session_close = time(9, 30), time(16, 0)
+        if local_now.weekday() >= 5 or local_clock < session_open:
+            if data_date is None:
+                return result("stale", "行情已过期，保留最近有效数据；请检查连接及所选源对该标的的支持范围")
+            if data_date > local_today.isoformat():
+                return result("unknown", "行情日期异常，请检查数据源")
+            if data_date < prev_weekday(local_today).isoformat():
+                return result("stale", "行情已过期，保留最近有效数据；请检查连接及所选源对该标的的支持范围")
+            return result("historical", "历史行情，按实际数据日期显示")
+        if data_date is None or data_date < local_today.isoformat():
+            return result("stale", "行情已过期，保留最近有效数据；请检查连接及所选源对该标的的支持范围")
+        if data_date > local_today.isoformat():
+            return result("unknown", "行情日期异常，请检查数据源")
+        if row.get("prepared_daily"):
+            return result("historical", "日K补齐数据，尚未取得实时行情")
+        if self.paused:
+            return result("paused", "实时行情暂时暂停，保留最近有效数据")
+        if not self.enabled:
+            return result("disabled", "实时行情未开启，保留最近有效数据")
+        if stamp is None:
+            return result("unknown", "当日数据缺少行情时间，无法确认实时性")
+        if market == "hk":
+            active = local_clock < time(12, 0) or time(13, 0) <= local_clock < session_close
+            boundary = time(12, 0) if local_clock < time(13, 0) else session_close
+        else:
+            active = local_clock < session_close
+            boundary = session_close
+        reference = local_now if active else datetime.combine(local_today, boundary, local_now.tzinfo)
         if reference.timestamp() * 1000 - stamp > self.max_age_ms:
             return result("delayed", "行情更新延迟，保留最近有效数据，请检查数据源与连接")
         return result("live", "实时行情") if active else result("historical", "休盘行情，按最后有效时间显示")

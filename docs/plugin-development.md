@@ -4,6 +4,8 @@
 
 Provider 在接口边界完成单位、标的和复权口径转换。新增来源沿用现有路由及服务接口。
 
+港美股接入仍要求 `get_daily` 返回原价；前复权投影或历史因子需单独取得，不允许把已复权 OHLC 当作 `daily` 原价返回。当前市场路由与缺失能力行为见 [多市场说明](./multi-market.md#数据和-provider)。
+
 > 无代码接入(纯 HTTP YAML 配置)请看 [custom-data-source.md](./custom-data-source.md),
 > 两种方式遵循同一套内部数据契约。
 
@@ -414,3 +416,14 @@ Fuyao 股票批量历史日K固定请求 `interval=1d&adjust=none`，并核对�
 
 注册后, 插件和用户 YAML 自定义源走**完全相同的路由路径**(services 层的
 `provider_has_dataset` / `get_provider` 调用), 无需额外集成代码。
+
+## 市场覆盖补充
+
+港美股接入见 [多市场说明](multi-market.md)。Python Provider 可选择声明
+`supported_markets = ("cn", "hk", "us")`，或按数据集声明
+`supported_markets = {"daily": ("cn", "us"), "realtime": ("us",)}`。
+未声明时保留旧插件行为，实际返回数据仍须覆盖请求的市场；内置 fuyao、tdxquant
+按当前适配固定为 A 股。市场级路由沿用能力矩阵，不改变原 Provider 方法签名。
+港美股实时可实现现有 `get_realtime_symbols(symbols, asset_type="stock")`，
+返回与 `realtime` 相同的标准记录，`timestamp` 为供应商快照的 epoch 毫秒、
+`last_price` 为原币价格、`change_pct` 为小数比例。不得用请求完成时间冒充报价时间。

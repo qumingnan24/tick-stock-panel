@@ -682,6 +682,103 @@ def test_codex_config_preserves_remote_provider_without_docker_rewrite(monkeypat
     assert provider["requires_openai_auth"] is True
 
 
+def test_codex_config_rejects_model_outside_custom_provider_catalog(monkeypatch, tmp_path):
+    """magpie 等自定义网关: 目录外的模型名快速失败并给出「跟随本机默认」指引。"""
+    catalog = tmp_path / "magpie-models.json"
+    catalog.write_text(
+        '{"models": [{"slug": "remote-magpie/bd/x"}, {"slug": "remote-magpie/bd/y"}]}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ai_provider, "_codex_home", lambda: tmp_path)
+    monkeypatch.setattr(ai_provider, "current_ai_model", lambda: "")
+    monkeypatch.setattr(ai_provider, "current_codex_reasoning_effort", lambda: "")
+    monkeypatch.setattr(
+        ai_provider,
+        "_read_codex_config",
+        lambda: {
+            "model_provider": "magpie",
+            "model": "remote-magpie/bd/x",
+            "model_catalog_json": "magpie-models.json",
+            "model_providers": {
+                "magpie": {
+                    "base_url": "http://127.0.0.1:3425/v1",
+                    "wire_api": "responses",
+                    "http_headers": {"x-openai-actor-authorization": "magpie"},
+                }
+            },
+        },
+    )
+    path = tmp_path / "config.toml"
+
+    with pytest.raises(ValueError, match="跟随本机 Codex 默认"):
+        ai_provider._write_compatible_codex_config(path, model_override="gpt-5.6-sol")
+
+    ai_provider._write_compatible_codex_config(path, model_override="remote-magpie/bd/y")
+    with path.open("rb") as f:
+        config = tomllib.load(f)
+    assert config["model"] == "remote-magpie/bd/y"
+
+
+def test_codex_config_without_catalog_keeps_model_override(monkeypatch, tmp_path):
+    """无 model_catalog_json 的自定义网关不做目录校验 (不误伤无目录的第三方网关)。"""
+    monkeypatch.setattr(ai_provider, "current_ai_model", lambda: "")
+    monkeypatch.setattr(ai_provider, "current_codex_reasoning_effort", lambda: "")
+    monkeypatch.setattr(
+        ai_provider,
+        "_read_codex_config",
+        lambda: {
+            "model_provider": "remote-api",
+            "model_providers": {"remote-api": {"base_url": "https://custom.example/v1"}},
+        },
+    )
+    path = tmp_path / "config.toml"
+    ai_provider._write_compatible_codex_config(path, model_override="gpt-5.6-sol")
+    with path.open("rb") as f:
+        config = tomllib.load(f)
+    assert config["model"] == "gpt-5.6-sol"
+
+
+def test_prepare_codex_home_copies_catalog_and_writes_headers(monkeypatch, tmp_path):
+    """隔离 CODEX_HOME: 复制模型目录文件, 保留 http_headers 与 model_catalog_json 键。"""
+    source = tmp_path / "real-home"
+    source.mkdir()
+    (source / "auth.json").write_text('{"tokens": {}}', encoding="utf-8")
+    (source / "magpie-models.json").write_text(
+        '{"models": [{"slug": "remote-magpie/bd/x"}]}', encoding="utf-8",
+    )
+    monkeypatch.setattr(ai_provider, "_codex_home", lambda: source)
+    monkeypatch.setattr(ai_provider, "current_ai_model", lambda: "")
+    monkeypatch.setattr(ai_provider, "current_codex_reasoning_effort", lambda: "")
+    monkeypatch.setattr(
+        ai_provider,
+        "_read_codex_config",
+        lambda: {
+            "model_provider": "magpie",
+            "model": "remote-magpie/bd/x",
+            "model_catalog_json": "magpie-models.json",
+            "model_providers": {
+                "magpie": {
+                    "base_url": "http://127.0.0.1:3425/v1",
+                    "wire_api": "responses",
+                    "http_headers": {"x-openai-actor-authorization": "magpie"},
+                }
+            },
+        },
+    )
+    target = tmp_path / "isolated"
+    target.mkdir()
+
+    ai_provider._prepare_codex_home(target)
+
+    assert (target / "magpie-models.json").exists()
+    assert (target / "auth.json").exists()
+    with (target / "config.toml").open("rb") as f:
+        config = tomllib.load(f)
+    assert config["model_catalog_json"] == "magpie-models.json"
+    headers = config["model_providers"]["magpie"]["http_headers"]
+    assert headers["x-openai-actor-authorization"] == "magpie"
+
+
 # ---- Codex CLI 可用性检测 (实跑 --version, 不再仅 which) ----
 
 

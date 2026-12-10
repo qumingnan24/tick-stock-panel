@@ -9,6 +9,7 @@ vi.mock('./api', () => ({ api: { subscribeQuotes: vi.fn(async () => ({ lease_sec
 let root: Root
 let host: HTMLDivElement
 function Detail({ symbol }: { symbol: string }) { useQuoteSubscription(symbol); return null }
+function MarketSidebar({ market }: { market: string }) { useQuoteSubscription('', true, market); return null }
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   vi.useFakeTimers(); vi.clearAllMocks()
@@ -46,4 +47,13 @@ it('a hidden window stops renewing and renews immediately on return', async () =
   visibility.mockReturnValue('visible')
   await act(async () => document.dispatchEvent(new Event('visibilitychange')))
   expect(api.subscribeQuotes).toHaveBeenCalledTimes(2)
+})
+
+it('releases the old market lease and registers the new market without a stock focus', async () => {
+  await act(async () => root.render(<MarketSidebar market="us" />))
+  const first = vi.mocked(api.subscribeQuotes).mock.calls[0]
+  expect(first.slice(1)).toEqual([[], 'us'])
+  await act(async () => root.render(<MarketSidebar market="hk" />))
+  expect(api.unsubscribeQuotes).toHaveBeenCalledWith(first[0])
+  expect(vi.mocked(api.subscribeQuotes).mock.calls.at(-1)?.slice(1)).toEqual([[], 'hk'])
 })

@@ -32,6 +32,7 @@ DIRECTIONS = {"entry", "exit", "both"}
 STRATEGY_NOTIFY_EVENTS = {"buy_signal", "sell_signal", "pool_entry", "pool_exit"}
 SEVERITIES = {"info", "warn", "critical"}
 OPS = {">", ">=", "<", "<=", "==", "!="}
+FOREIGN_REALTIME_FIELDS = {"raw_close": "最新价（不复权，市场原币）", "change_pct": "涨跌幅（小数比例）"}
 # ladder 规则: 封单监控的指标 (量=手, 额=元)
 LADDER_METRICS = {"sealed_vol", "sealed_amount"}
 # ladder 规则: 方向 (up=涨停炸板预警, down=跌停翘板预警)
@@ -113,6 +114,30 @@ def validate(rule: dict) -> None:
         raise ValueError("规则 name 不能为空")
     if rule.get("type") not in RULE_TYPES:
         raise ValueError(f"type 必须是 {RULE_TYPES} 之一")
+    from app.markets import ALL_MARKETS, market_of
+
+    market = rule.get("market", "cn")
+    if market not in ALL_MARKETS:
+        raise ValueError("market 必须是 cn/hk/us")
+    if rule.get("scope", "symbols") == "symbols" and any(
+        market_of(str(symbol)) != market for symbol in rule.get("symbols", [])
+    ):
+        raise ValueError("监控标的必须属于规则市场，不支持跨市场混用")
+    if market != "cn":
+        if rule.get("type") == "date":
+            # 到期提醒是纯日历窗口, 无行情条件, 港美股同样可用
+            if rule.get("asset_type", "stock") != "stock":
+                raise ValueError("港美股日期提醒仅支持股票")
+        elif rule.get("type") != "price" or rule.get("asset_type", "stock") != "stock":
+            raise ValueError("港美股首期仅支持股票实时价格/涨跌幅监控，其他规则暂不支持")
+        if rule.get("scope", "symbols") not in {"symbols", "watchlist_group"}:
+            raise ValueError("港美股仅支持指定标的或自选分组，不支持全市场监控")
+        for condition in rule.get("conditions", []):
+            if condition.get("field") not in FOREIGN_REALTIME_FIELDS or condition.get("op") not in OPS:
+                raise ValueError("港美股仅支持最新原价和涨跌幅阈值，不支持日线指标或分钟信号")
+            value = condition.get("value")
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError("港美股阈值必须是有限数字")
 
     # 指数规则: 仅 signal/price + symbols 作用域 + 不含分时信号
     # (指数无涨跌停/策略/封单语义; 无本地分钟K, 分时信号会静默不触发)
@@ -180,6 +205,10 @@ def validate(rule: dict) -> None:
         if rule.get("sector_trigger") == "momentum" and rule.get("window_minutes") not in SECTOR_WINDOWS:
             raise ValueError(f"板块异动窗口必须是 {sorted(SECTOR_WINDOWS)} 分钟之一")
     elif rule.get("type") == "abnormal":
+        from app.markets import market_of
+
+        if rule.get("scope") == "symbols" and any(market_of(str(symbol)) != "cn" for symbol in (rule.get("symbols") or [])):
+            raise ValueError("港美股不支持A股监管异动告警，请使用当前市场量价观察")
         # 异动边缘监控: threshold_pct = 接近度阈值% (|偏离值|/规则阈值), 不用 conditions
         if rule.get("asset_type", "stock") != "stock":
             raise ValueError("异动监控仅支持个股 (偏离值仅对个股计算)")
@@ -298,6 +327,7 @@ def validate(rule: dict) -> None:
 def normalize(rule: dict) -> dict:
     """补全默认字段,返回规范化后的规则 (不校验)。"""
     r = dict(rule)
+    r.setdefault("market", "cn")
     r.setdefault("enabled", True)
     r.setdefault("asset_type", "stock")
     # sector/abnormal 默认全市场 (sector 随后强制 all; abnormal 支持指定标的)

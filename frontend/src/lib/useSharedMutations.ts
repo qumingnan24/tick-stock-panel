@@ -6,10 +6,10 @@ import { api } from './api'
 import { QK } from './queryKeys'
 
 /** 切换实时行情 — Layout / Data 共用 */
-export function useToggleRealtimeQuotes() {
+export function useToggleRealtimeQuotes(market = 'cn') {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: (enabled: boolean) => api.updateRealtimeQuotes(enabled),
+    mutationFn: (enabled: boolean) => market === 'cn' ? api.updateRealtimeQuotes(enabled) : api.updateRealtimeQuotes(enabled, market),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: QK.preferences })
       qc.invalidateQueries({ queryKey: QK.quoteStatus })

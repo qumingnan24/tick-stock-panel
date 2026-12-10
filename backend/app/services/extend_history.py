@@ -24,7 +24,6 @@ from app.data_providers.capability_set import Cap, CapabilitySet
 from app.parquet import parquet_glob
 from app.repository import KlineRepository
 from app.services import kline_sync
-from app.services.pipeline_jobs import job_store
 
 logger = logging.getLogger(__name__)
 
@@ -187,7 +186,7 @@ def run_extend_history(
     logger.info("extend_history: full enriched rebuild start")
 
     from app.indicators.pipeline import run_pipeline
-    written_enriched = run_pipeline()
+    run_pipeline()
 
     enriched_dir = repo.store.data_dir / "kline_daily_enriched"
     enriched_days = len(list(enriched_dir.glob("date=*"))) if enriched_dir.exists() else 0

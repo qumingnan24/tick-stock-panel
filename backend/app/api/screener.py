@@ -7,11 +7,10 @@ import glob as _glob
 import logging
 import math
 import os
-import re
 import time
 from dataclasses import asdict, replace
 from datetime import date, datetime
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
@@ -44,6 +43,7 @@ class CustomRequest(BaseModel):
     as_of: Optional[date] = None
     ext_columns: Optional[str] = None
     asset_type: str = "stock"
+    market: Literal["cn", "hk", "us"] = "cn"
 
 
 class PresetRequest(BaseModel):
@@ -54,6 +54,71 @@ class PresetRequest(BaseModel):
     asset_type: str = "stock"
     timeframe: str = "1d"
     ensure: bool = False
+    market: Literal["cn", "hk", "us"] = "cn"
+
+
+_LIMIT_DEPENDENT_SIGNALS = {
+    "signal_limit_up", "signal_limit_down", "signal_broken_limit_up", "signal_limit_down_recovery",
+}
+_NEAR_HIGH_RATIO = 0.995
+_NEAR_LOW_RATIO = 1.005
+
+
+def _market_compatible_strategy(meta: dict, market: str) -> bool:
+    if market == "cn":
+        return True
+    signals = set(meta.get("entry_signals") or []) | set(meta.get("exit_signals") or [])
+    signals.update(alert.get("field") for alert in meta.get("alerts") or [] if isinstance(alert, dict))
+    return not bool(signals & _LIMIT_DEPENDENT_SIGNALS)
+
+
+def _run_market_strategies(request, body):
+    from app.markets import get_market
+
+    market = body.get("market", "cn")
+    get_market(market)
+    if body.get("asset_type", "stock") != "stock" or body.get("timeframe", "1d") != "1d":
+        raise HTTPException(400, "港美股当前仅支持股票日线策略")
+    repo = request.app.state.repo
+    engine = getattr(request.app.state, "strategy_engine", None)
+    if engine is None:
+        raise HTTPException(503, "策略引擎未初始化")
+    service = ScreenerService(repo, market=market)
+    raw_date = body.get("as_of")
+    try:
+        as_of = date.fromisoformat(raw_date) if isinstance(raw_date, str) else raw_date or service.latest_date()
+    except ValueError as exc:
+        raise HTTPException(400, "as_of 必须为 YYYY-MM-DD") from exc
+    if not as_of:
+        return {"as_of": None, "results": {}, "market": market}
+    metadata = {meta["id"]: meta for meta in engine.list_strategies() if not meta.get("research_only")}
+    requested = body.get("strategy_ids") or list(metadata)
+    unknown = [strategy_id for strategy_id in requested if strategy_id not in metadata]
+    compatible = [strategy_id for strategy_id in requested if strategy_id in metadata
+                  and _market_compatible_strategy(metadata[strategy_id], market)]
+    overrides = {strategy_id: strategy_config.load_override(repo.store.data_dir, strategy_id)
+                 for strategy_id in compatible}
+    params = {strategy_id: dict(overrides[strategy_id].get("params") or {}) for strategy_id in compatible}
+    _admit_submission(request)
+    with strategy_run_queue.MANAGER.execution():
+        context = service.build_strategy_context(
+            engine, as_of, compatible, params_map=params, overrides_map=overrides,
+        ) if compatible else None
+        computed = engine.run_all(context, params_map=params, overrides_map=overrides, strategy_ids=compatible) if compatible else {}
+    results = {
+        strategy_id: {"total": result.total, "as_of": str(as_of), "rows": _safe(asdict(result)).get("rows", [])}
+        for strategy_id, result in computed.items()
+    }
+    if context is not None and "amount" in context.current.columns and context.current["amount"].null_count() == context.current.height:
+        for result in results.values():
+            result["warnings"] = ["来源未提供成交额，成交额过滤未参与计算"]
+    if body.get("pool") is not None:
+        for result in results.values():
+            result["rows"] = [row for row in result["rows"] if row.get("symbol") in body["pool"]]
+            result["total"] = len(result["rows"])
+    if results:
+        strategy_cache.write_cache(repo.store.data_dir, str(as_of), results, market=market, strict=True)
+    return {"as_of": str(as_of), "results": results, "market": market, "skipped_unknown": unknown}
 
 
 def _safe(result_dict: dict) -> dict:
@@ -377,14 +442,16 @@ def _rows_with_live_quotes(
     return merged
 
 
-def _cached_with_live_quotes(request: Request, include_events: bool = False) -> dict:
+def _cached_with_live_quotes(request: Request, include_events: bool = False, market: str = "cn") -> dict:
     """盘后缓存 + 监控实时结果 + 当前行情展示字段覆盖。
 
     与 `_cached_with_realtime` 的区别: 后者只覆盖「加入监控的策略」(每轮行情
     重算结果), 未加监控的策略仍显示计算时点价格。这里对所有策略只覆盖价格类
     展示字段, 行情轮询期间列表与详情保持一致。
     """
-    cached = _cached_with_realtime(request)
+    cached = _cached_with_realtime(request) if market == "cn" else _cached_with_realtime(request, market)
+    if market != "cn":
+        return cached
     results = cached.get("results") or {}
     ever_rows = cached.get("today_ever_rows")
     if not results and not ever_rows:
@@ -455,6 +522,7 @@ def strategies(
     request: Request,
     asset_type: str = Query("stock"),
     timeframe: str = Query("1d"),
+    market: str = "cn",
 ):
     """兼容策略清单端点；唯一数据源为 StrategyEngine。"""
     data_dir = request.app.state.repo.store.data_dir
@@ -464,6 +532,8 @@ def strategies(
     presets = []
     library = strategy_pool.library_metadata(data_dir)
     for meta in engine.list_strategies():
+        if not _market_compatible_strategy(meta, market):
+            continue
         if meta.get("research_only"):
             continue
         if asset_type not in meta.get("asset_types", ["stock"]):
@@ -485,7 +555,7 @@ def strategies(
 @router.post("/run")
 def run_custom(req: CustomRequest, request: Request):
     repo = request.app.state.repo
-    svc = ScreenerService(repo, asset_type=req.asset_type)
+    svc = ScreenerService(repo, asset_type=req.asset_type, market=req.market)
     as_of = req.as_of or svc.latest_date()
     if not as_of:
         raise HTTPException(status_code=400,
@@ -515,6 +585,12 @@ def run_custom(req: CustomRequest, request: Request):
 
 @router.post("/run_preset")
 def run_preset(req: PresetRequest, request: Request):
+    if req.market in ("hk", "us"):
+        payload = _run_market_strategies(request, {**req.model_dump(), "strategy_ids": [req.strategy_id]})
+        result = payload["results"].get(req.strategy_id)
+        if result is None:
+            raise HTTPException(400, "策略不存在、依赖A股涨跌停，或所选市场暂无数据")
+        return {**result, "strategy": req.strategy_id, "elapsed_ms": 0}
     repo = request.app.state.repo
     svc = ScreenerService(repo, asset_type=req.asset_type)
     as_of = req.as_of or svc.latest_date()
@@ -576,9 +652,11 @@ def run_preset(req: PresetRequest, request: Request):
     return _result_with_ext(safe_data, ext_values)
 
 
-def _cached_with_realtime(request: Request) -> dict:
+def _cached_with_realtime(request: Request, market: str = "cn") -> dict:
     """读取盘后缓存，并用监控引擎的实时结果覆盖同策略。"""
     data_dir = request.app.state.repo.store.data_dir
+    if market in ("hk", "us"):
+        return strategy_cache.read_cache(data_dir, market) or {"as_of": None, "results": {}, "updated_at": None}
     from app.services.daily_health import assert_usable
     assert_usable(data_dir)
     cached = strategy_cache.read_cache(data_dir)
@@ -606,6 +684,7 @@ def get_cached(
     request: Request,
     ext_columns: Optional[str] = Query(None, description="逗号分隔: config_id.field_name"),
     include_events: bool = False,
+    market: str = "cn",
 ):
     """读取策略结果缓存, 并叠加监控引擎本轮实时算出的结果。
 
@@ -616,7 +695,7 @@ def get_cached(
     - 价格类展示字段统一用当前实时快照覆盖 (同日才覆盖), 避免列表显示扫描时刻
       价格、详情显示实时价格造成的"同一只票两个涨幅"。
     """
-    cached = _cached_with_live_quotes(request, include_events)
+    cached = _cached_with_live_quotes(request, include_events) if market == "cn" else _cached_with_live_quotes(request, include_events, market)
 
     # 无任何数据 (盘后缓存空 + 无实时结果) → 返回空标记, 前端据此提示
     if not cached.get("results") and cached.get("as_of") is None:
@@ -641,12 +720,12 @@ def get_cached(
 
 
 @router.get("/cached-summary")
-def get_cached_summary(request: Request, task_id: str | None = None):
+def get_cached_summary(request: Request, task_id: str | None = None, market: str = "cn"):
     """返回策略卡片所需的轻量摘要，不序列化股票明细。"""
     # Observe task completion before reading its published cache, so a result
     # committed during this request cannot stop polling with an older snapshot.
     task = strategy_run_queue.MANAGER.task_status(task_id) if task_id else None
-    cached = _cached_with_realtime(request)
+    cached = _cached_with_realtime(request) if market == "cn" else _cached_with_realtime(request, market)
     results = cached.get("results") or {}
     summary = {
         sid: {
@@ -678,7 +757,7 @@ def get_cached_summary(request: Request, task_id: str | None = None):
     # 以 handle 快照合入 (仅 as_of 与日线缓存同日的), 前端轮询本端点点亮卡片。
     minute_pending: list[str] = []
     identity = screener_work.hard_identity(request.app.state.repo, getattr(request.app.state, "strategy_engine", None), "stock")
-    for m in strategy_run_queue.MANAGER.minute_summaries(identity=identity, asset_type="stock"):
+    for m in (strategy_run_queue.MANAGER.minute_summaries(identity=identity, asset_type="stock") if market == "cn" else []):
         if m.get("as_of") != cached_as_of:
             continue
         for sid, item in (m.get("results") or {}).items():
@@ -703,13 +782,14 @@ def get_cached_result(
     request: Request,
     ext_columns: Optional[str] = Query(None, description="逗号分隔: config_id.field_name"),
     include_events: bool = False,
+    market: str = "cn",
 ):
     """按需返回单个策略的完整明细及其今日失效行。
 
     与 /cached 一致: 价格类展示字段用当前实时快照覆盖 (同日才覆盖), 保证
     详情里的涨跌幅与列表、以及个股详情弹窗同源。
     """
-    cached = _cached_with_live_quotes(request, include_events)
+    cached = _cached_with_live_quotes(request, include_events) if market == "cn" else _cached_with_live_quotes(request, include_events, market)
     raw_result = (cached.get("results") or {}).get(strategy_id)
     if not isinstance(raw_result, dict):
         return {
@@ -958,6 +1038,10 @@ def run_all(request: Request, body: Optional[dict] = None):
     t_total = time.perf_counter()
 
     body = body or {}
+    if body.get("market", "cn") not in ("cn", "hk", "us"):
+        raise HTTPException(400, "market 必须为 cn/hk/us")
+    if body.get("market") in ("hk", "us"):
+        return _run_market_strategies(request, body)
     repo = request.app.state.repo
     asset_type = str(body.get("asset_type") or "stock")
     timeframe = str(body.get("timeframe") or "1d")
@@ -1128,6 +1212,7 @@ def limit_ladder(
     as_of: Optional[date] = None,
     direction: str = Query("up", description="up=涨停梯队 | down=跌停梯队"),
     ext_columns: Optional[str] = Query(None, description="逗号分隔: config_id.field_name"),
+    market: str = "cn",
 ):
     """连板/连跌梯队 — 按连板数分组, 含三状态。
     返回: tiers = [{ boards, count, stocks: [{symbol,name,change_pct,status,...}] }]
@@ -1141,6 +1226,8 @@ def limit_ladder(
     """
     import polars as pl
 
+    if market in ("hk", "us"):
+        return _limit_ladder_market(request, market, as_of)
     is_down = direction == "down"
 
     # 按 direction 参数化字段映射
@@ -1394,6 +1481,59 @@ def limit_ladder(
         },
         "sealed_counts_up": sealed_counts_up,
         "sealed_counts_down": sealed_counts_down,
+    }
+
+
+def _limit_ladder_market(request: Request, market: str, as_of: date | None) -> dict:
+    import polars as pl
+
+    service = ScreenerService(request.app.state.repo, market=market)
+    as_of = as_of or service.latest_date()
+    frame = service._load_enriched_for_date(as_of) if as_of else pl.DataFrame()
+    counts = {"up": 0, "down": 0}
+    tiers = []
+    if not frame.is_empty():
+        high = pl.lit(False)
+        low = pl.lit(False)
+        if "high_60d" in frame.columns:
+            high = (pl.col("high_60d") > 0) & (pl.col("close") >= pl.col("high_60d") * _NEAR_HIGH_RATIO)
+        if "low_60d" in frame.columns:
+            low = (pl.col("low_60d") > 0) & (pl.col("close") <= pl.col("low_60d") * _NEAR_LOW_RATIO)
+        if "signal_n_day_high" in frame.columns:
+            high = high | pl.col("signal_n_day_high").fill_null(False)
+        if "signal_n_day_low" in frame.columns:
+            low = low | pl.col("signal_n_day_low").fill_null(False)
+        counts["up"] = frame.filter(high.fill_null(False)).height
+        counts["down"] = frame.filter(low.fill_null(False)).height
+        if "signal_n_day_high" in frame.columns:
+            counts["up"] = frame.filter(pl.col("signal_n_day_high").fill_null(False)).height
+        if "signal_n_day_low" in frame.columns:
+            counts["down"] = frame.filter(pl.col("signal_n_day_low").fill_null(False)).height
+        momentum = pl.col("momentum_20d").fill_null(0) if "momentum_20d" in frame.columns else pl.lit(0.)
+        volume = (
+            (pl.col("vol_ratio_5d").fill_null(0) >= 1.5) & (pl.col("change_pct").fill_null(0) > 0)
+            if {"vol_ratio_5d", "change_pct"}.issubset(frame.columns) else pl.lit(False)
+        )
+        boards = (pl.when(momentum >= .25).then(5).when(momentum >= .15).then(4)
+                  .when(momentum >= .08).then(3).when(momentum >= .03).then(2).otherwise(1))
+        frame = frame.with_columns(
+            boards.alias("boards"), boards.alias("consecutive_limit_ups"),
+            pl.lit(0, dtype=pl.UInt32).alias("consecutive_limit_downs"),
+            pl.when(high).then(pl.lit("high")).when(volume).then(pl.lit("volume"))
+            .when(momentum >= .03).then(pl.lit("momentum")).otherwise(None).alias("status"),
+            pl.lit(None).alias("sealed_status"), pl.lit(None).alias("sealed_vol"),
+        ).filter(pl.col("boards") >= 2)
+        rows = _safe({"rows": frame.to_dicts()})["rows"]
+        grouped = {}
+        for row in rows:
+            grouped.setdefault(int(row["boards"]), []).append(row)
+        tiers = [{"boards": board, "count": len(stocks), "stocks": stocks}
+                 for board, stocks in sorted(grouped.items(), reverse=True)]
+    return {
+        "as_of": str(as_of) if as_of else None, "tiers": tiers, "market": market,
+        "counts": counts, "counts_raw": counts, "sealed_ready": False, "sealed_age": None,
+        "sealed_counts": {"real": 0, "fake": 0, "pending": 0},
+        "sealed_counts_up": None, "sealed_counts_down": None,
     }
 
 

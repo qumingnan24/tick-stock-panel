@@ -496,6 +496,24 @@ def get_realtime_data_provider() -> str:
     return _validated_provider(provider, "realtime_data_provider")
 
 
+def get_market_data_provider(dataset: str, market: str = "cn") -> str:
+    from app.data_providers.capabilities import CAPABILITY_REGISTRY
+    from app.markets import get_market
+
+    get_market(market)
+    field = next(cap["field"] for cap in CAPABILITY_REGISTRY if cap["id"] == dataset)
+    if market != "cn":
+        raw = load().get("market_data_providers", {}).get(market, {}).get(field)
+        return str(raw or "tickflow").lower()
+    getters = {
+        "daily": get_daily_data_provider, "adj_factor": get_adj_factor_provider,
+        "realtime": get_realtime_data_provider, "minute": get_minute_data_provider,
+        "full_minute": get_full_minute_data_provider, "depth5": get_depth5_data_provider,
+        "financial": get_financial_provider,
+    }
+    return getters[dataset]()
+
+
 def get_financial_provider() -> str:
     provider = str(load().get("financial_data_provider", "tickflow") or "tickflow").lower()
     return _validated_provider(provider, "financial_data_provider")

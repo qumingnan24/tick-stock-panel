@@ -92,6 +92,10 @@ def is_st_name(name: str | None) -> bool:
 
 
 def rule_for(symbol: str, name: str | None) -> AbnormalRule:
+    from app.markets import market_of
+
+    if market_of(symbol) != "cn":
+        raise ValueError("港美股不支持A股监管偏移异动规则")
     board = board_of(symbol)
     st = is_st_name(name)
     # 主板风险警示股票 2026-07-06 起与普通股票同标准 (涨跌幅 10%,
@@ -287,14 +291,34 @@ _INTRADAY_COLS = ("symbol", "name", "close", "change_pct", "amplitude",
                   "vol_ratio_5d", "turnover_rate", "consecutive_limit_ups")
 
 
-def build_intraday(repo: Any, limit: int = 500) -> dict[str, Any]:
+def build_intraday(repo: Any, limit: int = 500, *, market: str = "cn") -> dict[str, Any]:
     """enriched 最新快照 → 当日异动信号命中行 (含各类型计数)。"""
-    df, cache_date = repo.get_enriched_latest()
+    from app.markets import get_market
+
+    meta = get_market(market)
+    foreign = market != "cn"
+    df, cache_date = repo.get_enriched_latest_market(market) if foreign else repo.get_enriched_latest()
+    if foreign and not df.is_empty() and "symbol" in df.columns:
+        df = df.filter(pl.col("symbol").str.to_uppercase().str.ends_with(".HK" if market == "hk" else ".US"))
+    signal_defs = _INTRADAY_SIGNALS[4:] if foreign else _INTRADAY_SIGNALS
+    present = [(column, key) for column, key in signal_defs if column in df.columns]
+    metadata = {}
+    if foreign:
+        metadata = {
+            "market": market, "basis": "daily", "sample_count": df.height,
+            "supported_signals": [key for _, key in present],
+            "missing_signals": [key for column, key in signal_defs if column not in df.columns],
+            "notice": (
+                f"当前为{meta.label}本地日K量价观察，不是盘中实时或全市场快照；"
+                "竞价、A股监管偏移、涨跌停及后台异动告警暂不支持。"
+                + (" 暂无当前市场日K，请先同步数据。" if df.is_empty()
+                   else " 缺少可用量价信号，请检查信号定义和日K数据。" if not present else "")
+            ),
+        }
     empty = {"cache_date": cache_date.isoformat() if cache_date else None,
-             "counts": {}, "rows": []}
+             "counts": {}, "rows": [], **metadata}
     if df.is_empty() or "symbol" not in df.columns:
         return empty
-    present = [(c, k) for c, k in _INTRADAY_SIGNALS if c in df.columns]
     if not present:
         return empty
 
@@ -304,7 +328,7 @@ def build_intraday(repo: Any, limit: int = 500) -> dict[str, Any]:
     counts = {k: int(hits[c].fill_null(False).sum()) for c, k in present}
 
     sig_cols = {k: hits[c].fill_null(False).to_list() for c, k in present}
-    base_cols = [c for c in _INTRADAY_COLS if c in hits.columns]
+    base_cols = [c for c in _INTRADAY_COLS if c in hits.columns and (not foreign or c != "consecutive_limit_ups")]
     base = hits.select(base_cols).to_dicts()
     rows: list[dict[str, Any]] = []
     for i, r in enumerate(base):
@@ -318,4 +342,4 @@ def build_intraday(repo: Any, limit: int = 500) -> dict[str, Any]:
     for r in rows:
         r.pop("_prio", None)
     return {"cache_date": cache_date.isoformat() if cache_date else None,
-            "counts": counts, "rows": rows[:limit]}
+            "counts": counts, "rows": rows[:limit], **metadata}

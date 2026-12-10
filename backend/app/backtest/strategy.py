@@ -67,6 +67,7 @@ from app.indicators.pipeline import (
     LIMIT_SIGNAL_OUTPUTS,
     get_signal_dependencies,
 )
+from app.markets import get_market
 from app.services.engine_jobs.daily_snapshot import DailySnapshotRef
 from app.strategy.engine import StrategyDataContext, StrategyDef, StrategyEngine
 from app.strategy.scoring import (
@@ -655,6 +656,8 @@ class StrategyBacktestConfig:
     fees_pct: float = 0.0002
     commission_pct: float | None = None
     stamp_tax_pct: float | None = None
+    stamp_tax_double_sided: bool = False
+    market: str = "cn"
     slippage_bps: float = 5.0
     max_positions: int = 10
     max_exposure_pct: float = 1.0
@@ -677,6 +680,13 @@ class StrategyBacktestConfig:
     snapshot: DailySnapshotRef | None = None
 
     def __post_init__(self) -> None:
+        from app.markets import get_market
+
+        meta = get_market(self.market)
+        if self.market != "cn":
+            if self.stamp_tax_pct is None:
+                self.stamp_tax_pct = meta.stamp_tax
+            self.stamp_tax_double_sided = meta.stamp_tax_double_sided
         if self.price_basis not in ("qfq", "hfq", "dynamic"):
             raise ValueError("无效的策略回测复权方式")
         if self.entry_fill is None:
@@ -893,6 +903,7 @@ class StrategyBacktestService:
     @staticmethod
     def _matrix_prepare_signature(config: StrategyBacktestConfig) -> tuple:
         return (
+            config.market,
             config.strategy_id,
             None if config.symbols is None else tuple(config.symbols),
             config.start,
@@ -1051,6 +1062,7 @@ class StrategyBacktestService:
             raise ValueError("optimizer trials must share strategy, universe, range and overrides")
 
         first = configs[0]
+        self.engine.market = first.market
         strategy = self.strategy_engine.get(first.strategy_id)
         if strategy.execution_backend != "matrix_native":
             raise ValueError("shared MarketDataMatrix preparation requires matrix_native strategy")
@@ -1323,7 +1335,7 @@ class StrategyBacktestService:
         previous = getattr(self.engine, "_evidence", None)
         previous_inputs = getattr(self.engine, "_entry_data", None)
         try:
-            inputs = EntryInputData(data_dir, config.filter_data_version)
+            inputs = EntryInputData(data_dir, config.filter_data_version, market=config.market)
         except ValueError as exc:
             return StrategyBacktestResult(
                 run_id=uuid.uuid4().hex[:10], config=self._config_to_dict(config), error=str(exc),
@@ -1389,6 +1401,7 @@ class StrategyBacktestService:
         replay_scope: ExitStack,
     ) -> StrategyBacktestResult:
         t0 = time.perf_counter()
+        self.engine.market = config.market
         run_id = uuid.uuid4().hex[:10]
         result_policy = result_policy or BacktestResultPolicy()
         # 因子归因快照容器: 日线路径在 _apply_score 里填充, 其余路径保持空
@@ -1402,6 +1415,11 @@ class StrategyBacktestService:
                 error=msg,
                 elapsed_ms=(time.perf_counter() - t0) * 1000,
             )
+
+        if config.market != "cn" and (
+            config.asset_type != "stock" or config.minute_fill or config.snapshot is not None or config.price_basis != "qfq"
+        ):
+            return _err("港美股当前支持股票前复权日线回测，不支持ETF、分钟成交、后复权或A股归档快照")
 
         # 获取策略定义
         try:
@@ -1769,6 +1787,10 @@ class StrategyBacktestService:
             fees_pct=config.fees_pct,
             commission_pct=config.commission_pct,
             stamp_tax_pct=config.stamp_tax_pct,
+            stamp_tax_double_sided=config.stamp_tax_double_sided,
+            market=config.market,
+            lot_size=get_market(config.market).lot_size,
+            t_plus=get_market(config.market).t_plus,
             slippage_bps=config.slippage_bps,
             stop_loss_pct=stop_loss,
             take_profit_pct=take_profit,
@@ -2492,6 +2514,10 @@ class StrategyBacktestService:
             fees_pct=config.fees_pct,
             commission_pct=config.commission_pct,
             stamp_tax_pct=config.stamp_tax_pct,
+            stamp_tax_double_sided=config.stamp_tax_double_sided,
+            market=config.market,
+            lot_size=get_market(config.market).lot_size,
+            t_plus=get_market(config.market).t_plus,
             slippage_bps=config.slippage_bps,
             stop_loss_pct=stop_loss,
             take_profit_pct=take_profit,
@@ -3237,6 +3263,8 @@ class StrategyBacktestService:
             "fees_pct": c.fees_pct,
             "commission_pct": c.commission_pct,
             "stamp_tax_pct": c.stamp_tax_pct,
+            "stamp_tax_double_sided": c.stamp_tax_double_sided,
+            "market": c.market,
             "slippage_bps": c.slippage_bps,
             "max_positions": c.max_positions,
             "max_exposure_pct": c.max_exposure_pct,
