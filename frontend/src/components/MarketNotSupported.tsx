@@ -39,7 +39,7 @@ export function MarketNotSupportedHint({
         </p>
         {showGuide && (
           <p className="text-xs text-muted mb-4">
-            港美股可查看「看板」总览与「连板梯队」页的<strong>强度榜</strong>（新高突破 / 动量 / 放量）。
+            港美股可查看「看板」总览与「强度梯队」（新高突破 / 动量 / 放量）。
           </p>
         )}
         <button

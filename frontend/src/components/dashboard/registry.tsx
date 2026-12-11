@@ -11,7 +11,7 @@ import { Link } from 'react-router-dom'
 import { BarChart3, BellRing, Flame, Gauge, LineChart, Link2, Sparkles, Target, TrendingUp, TrendingDown, Coins, Repeat } from 'lucide-react'
 import type { AlertEvent, OverviewMarket } from '@/lib/api'
 import { fmtBigNum } from '@/lib/format'
-import { marketLabel } from '@/lib/market'
+import { marketLabel, type Market } from '@/lib/market'
 import { toNavItems, type NavItem } from '@/lib/listNav'
 import type { DimensionMembersTarget } from '@/components/DimensionMembersDialog'
 import { SealedBadge } from '@/components/SealedBadge'
@@ -50,6 +50,7 @@ export interface WidgetDef {
   /** 默认尺寸(添加新实例时), 布局默认坐标在 DEFAULT_LAYOUT */
   defW: number
   defH: number
+  markets?: readonly Market[]
   render: (ctx: WidgetCtx, item: DashboardItem) => ReactNode
 }
 
@@ -253,10 +254,8 @@ export const WIDGET_DEFS: WidgetDef[] = [
   },
   {
     id: 'concept-rank', label: '概念热度', icon: Flame, minW: 3, minH: 6, defW: 6, defH: 8,
-    render: ctx => (ctx.data.market ?? 'cn') !== 'cn' ? sectionCard(<>
-      <SectionTitle icon={Flame} title="概念数据" />
-      <p className="text-xs text-muted">当前市场未接入概念分类，不使用A股概念扩展表替代。</p>
-    </>) : (
+    markets: ['cn'],
+    render: ctx => (
       <HotRankCard title="概念热度" rank={ctx.data.concept_rank}
         configUrl={ctx.hasExtensionRoute('/concept-analysis') ? '/concept-analysis' : undefined}
         activeSymbol={ctx.activeSymbol('concept')}
@@ -266,10 +265,8 @@ export const WIDGET_DEFS: WidgetDef[] = [
   },
   {
     id: 'industry-rank', label: '行业热度', icon: Flame, minW: 3, minH: 6, defW: 6, defH: 8,
-    render: ctx => (ctx.data.market ?? 'cn') !== 'cn' ? sectionCard(<>
-      <SectionTitle icon={Flame} title="行业数据" />
-      <p className="text-xs text-muted">当前市场未接入行业分类，不使用A股行业扩展表替代。</p>
-    </>) : (
+    markets: ['cn'],
+    render: ctx => (
       <HotRankCard title="行业热度" rank={ctx.data.industry_rank}
         configUrl={ctx.hasExtensionRoute('/industry-analysis') ? '/industry-analysis' : undefined}
         activeSymbol={ctx.activeSymbol('industry')}
@@ -353,12 +350,14 @@ export function widgetDef(id: WidgetType): WidgetDef | undefined {
   return _DEF_INDEX.get(id)
 }
 
+export function widgetSupportsMarket(def: WidgetDef, market: Market = 'cn'): boolean {
+  return def.markets?.includes(market) ?? true
+}
+
 export function widgetLabel(id: WidgetType, market: OverviewMarket['market'] = 'cn'): string {
   if (market !== 'cn') {
     if (id === 'ladder') return '强度梯队'
     if (id === 'trend') return '趋势强度 / 强度观察'
-    if (id === 'concept-rank') return '概念数据'
-    if (id === 'industry-rank') return '行业数据'
     if (id === 'monitor') return `${marketLabel(market)}监控中心`
   }
   return widgetDef(id)?.label ?? id

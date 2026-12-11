@@ -117,17 +117,20 @@ export function cloneItems(items: DashboardItem[]): DashboardItem[] {
  */
 export function compactLayout<T extends { i: string; x: number; y: number; w: number; h: number }>(
   items: T[],
+  fixedIds?: ReadonlySet<string>,
 ): T[] {
-  const placed: Array<{ x: number; y: number; w: number; h: number }> = []
+  const placed = items.filter(item => fixedIds?.has(item.i))
   const settled = [...items]
     .sort((a, b) => a.y - b.y || a.x - b.x)
     .map((it) => {
+      if (fixedIds?.has(it.i)) return it
       let y = it.y
       const hits = (yy: number) => placed.some((p) =>
         !(p.x + p.w <= it.x || p.x >= it.x + it.w || p.y + p.h <= yy || p.y >= yy + it.h))
       while (hits(y)) y += 1
-      placed.push({ x: it.x, y, w: it.w, h: it.h })
-      return { ...it, y }
+      const item = { ...it, y }
+      placed.push(item)
+      return item
     })
   const order = new Map(items.map((it, idx) => [it.i, idx]))
   return settled.sort((a, b) => (order.get(a.i) ?? 0) - (order.get(b.i) ?? 0))

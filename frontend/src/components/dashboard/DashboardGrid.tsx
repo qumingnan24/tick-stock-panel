@@ -12,10 +12,9 @@
  * - 吸附: 拖拽/缩放全程按网格单元吸附, 拖动时占位格实时标出落点(grid.css 美化),
  *   松手按 200ms 过渡滑入格子。
  * - <768px 不挂网格, 组件按顺序纵排(RGL 只服务桌面宽度)。
- * - onLayoutChange 仅编辑态提交(挂载期 RGL 的规范化回调被忽略, 避免
- *   非编辑状态下布局意外写回)。
+ * - 拖拽、缩放结束时才提交坐标，切换市场时的自动压实不会触发保存。
  */
-import { useCallback, useMemo, type ReactNode } from 'react'
+import { useCallback, useMemo, useRef, useState, type ReactNode } from 'react'
 import GridLayout, { useContainerWidth, setTransform, type Layout } from 'react-grid-layout'
 import { getPageScale } from '@/lib/pageZoom'
 
@@ -38,8 +37,9 @@ import 'react-grid-layout/css/styles.css'
 import './grid.css'
 import { X } from 'lucide-react'
 import { cn } from '@/lib/cn'
+import { toast } from '@/components/Toast'
 import { GRID_COLS, GRID_MARGIN, GRID_ROW_HEIGHT, compactLayout, normalizeLayout, type DashboardItem } from './layout'
-import { DEFAULT_LAYOUT, isKnownWidgetType, minSizeOf, widgetDef, widgetLabel } from './registry'
+import { DEFAULT_LAYOUT, isKnownWidgetType, minSizeOf, widgetDef, widgetLabel, widgetSupportsMarket } from './registry'
 import type { WidgetCtx } from './registry'
 
 export function normalizeDashboardLayout(blob: unknown): DashboardItem[] {
@@ -54,27 +54,65 @@ export interface DashboardGridProps {
   editing: boolean
 }
 
+function sameBounds(first: Layout[number], second: Layout[number]): boolean {
+  return first.x === second.x && first.y === second.y && first.w === second.w && first.h === second.h
+}
+
 export function DashboardGrid({ ctx, items, onItemsChange, editing }: DashboardGridProps) {
   const { width, containerRef, mounted } = useContainerWidth({ measureBeforeMount: true })
+  const { market } = ctx.data
+  const visibleItems = useMemo(
+    () => items.filter(item => {
+      const def = widgetDef(item.t)
+      return def && widgetSupportsMarket(def, market)
+    }),
+    [items, market],
+  )
 
   const rglLayout = useMemo(
-    () => items.map(it => {
+    () => visibleItems.map(it => {
       const min = minSizeOf(it.t)
       return { i: it.i, x: it.x, y: it.y, w: it.w, h: it.h, minW: min.w, minH: min.h }
     }),
-    [items],
+    [visibleItems],
   )
 
-  const handleLayoutChange = useCallback((layout: Layout) => {
-    // RGL 回传全量布局(含 compact 后坐标); props 不在 layout 里, 从当前 items 续接。
-    // compactLayout 兜底消重叠后再写回持久化(与 normalizeLayout 加载侧同一防线),
-    // 确保存进后端的坐标永不互相压盖。
-    const map = new Map(layout.map(l => [l.i, l]))
-    const next = items.map(it => {
-      const l = map.get(it.i)
-      return l ? { ...it, x: l.x, y: l.y, w: l.w, h: l.h } : it
+  const layoutAtEditStart = useRef<Map<string, Layout[number]> | null>(null)
+  const [gridRevision, setGridRevision] = useState(0)
+  const handleEditStart = useCallback((layout: Layout) => {
+    layoutAtEditStart.current = new Map(layout.map(item => [item.i, { ...item }]))
+  }, [])
+
+  const commitEdit = useCallback((layout: Layout, movedId?: string) => {
+    const initial = layoutAtEditStart.current
+    layoutAtEditStart.current = null
+    if (!initial) return
+
+    const positions = new Map(layout.map(position => [position.i, position]))
+    const fixedIds = new Set<string>()
+    const next = items.map(item => {
+      const previous = initial.get(item.i)
+      const position = positions.get(item.i)
+      if (!previous || !position || sameBounds(previous, position)) {
+        fixedIds.add(item.i)
+        return item
+      }
+      return {
+        ...item,
+        x: position.x,
+        y: position.i === movedId || position.y !== previous.y ? position.y : item.y,
+        w: position.w,
+        h: position.h,
+      }
     })
-    onItemsChange(compactLayout(next))
+    if (fixedIds.size === items.length) return
+    const settled = compactLayout(next, fixedIds)
+    if (settled.some((item, index) => !sameBounds(item, items[index]))) {
+      onItemsChange(settled)
+    } else {
+      setGridRevision(revision => revision + 1)
+      toast('落点与已保存布局冲突，组件已恢复原位')
+    }
   }, [items, onItemsChange])
 
   const removeItem = useCallback((id: string) => {
@@ -102,12 +140,13 @@ export function DashboardGrid({ ctx, items, onItemsChange, editing }: DashboardG
       ) : isMobile ? (
         /* 移动端: 不挂网格, 纵排 */
         <div className="space-y-1.5">
-          {items.map(it => (
+          {visibleItems.map(it => (
             <div key={it.i} className="min-h-16">{renderWidget(it)}</div>
           ))}
         </div>
       ) : (
         <GridLayout
+          key={`${market}:${gridRevision}`}
           width={width}
           layout={rglLayout}
           positionStrategy={scaledStrategy(getPageScale())}
@@ -119,9 +158,12 @@ export function DashboardGrid({ ctx, items, onItemsChange, editing }: DashboardG
             threshold: 3,
           }}
           resizeConfig={{ enabled: editing, handles: ['n', 'e', 's', 'w', 'ne', 'nw', 'se', 'sw'] }}
-          onLayoutChange={editing ? handleLayoutChange : undefined}
+          onDragStart={handleEditStart}
+          onDragStop={editing ? (layout, previous) => commitEdit(layout, previous?.i) : undefined}
+          onResizeStart={editing ? handleEditStart : undefined}
+          onResizeStop={editing ? layout => commitEdit(layout) : undefined}
         >
-          {items.map(it => {
+          {visibleItems.map(it => {
             const def = widgetDef(it.t)
             const Icon = def?.icon
             return (

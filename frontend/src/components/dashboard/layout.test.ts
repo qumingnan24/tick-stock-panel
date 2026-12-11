@@ -179,6 +179,14 @@ describe('compactLayout', () => {
     expect(out.find(it => it.i === 'c')!.y).toBe(14)
   })
 
+  it('moves the edited card below a hidden card without shifting the hidden card', () => {
+    const hidden = box('concept-rank', 0, 4, 4, 9)
+    const moved = box('gainers', 0, 1, 2, 13)
+    expect(compactLayout([hidden, moved], new Set([hidden.i]))).toEqual([
+      hidden, { ...moved, y: 13 },
+    ])
+  })
+
   it('横向错开的组件不算碰撞', () => {
     const items = [box('a', 0, 0, 4, 8), box('b', 4, 0, 4, 8)]
     const out = compactLayout(items)

@@ -66,6 +66,14 @@ import { setCurrentTotal as setAlertTotal, useUnreadAlerts } from '@/lib/monitor
 import { ExtensionSlot } from '@/extensions/ExtensionSlot'
 import './navigation/sidebar.css'
 
+const CN_ONLY_NAV = new Map([
+  ['/stock-analysis', 'official.stock-analysis'],
+  ['/concept-analysis', 'official.concept-analysis'],
+  ['/industry-analysis', 'official.industry-analysis'],
+  ['/financials', 'official.financials'],
+  ['/paper', 'official.paper'],
+])
+
 // 核心四只指数 — 与后端 index_const.py 单一权威对齐 (前端展示层固定清单)
 export const CORE_INDEXES = [
   { symbol: '000001.SH', name: '上证指数' },
@@ -334,7 +342,7 @@ function AIConfigBadge({ configured, model }: { configured?: boolean; model?: st
 type NavState = 'expanded' | 'rail'
 
 export function Layout() {
-  const { market } = useMarket()
+  const { market, label: marketName } = useMarket()
   useStrategyLibrarySync()
   // ===== 共享 hooks (替代内联 useQuery) =====
   const { data: settingsState } = useSettings()
@@ -381,7 +389,9 @@ export function Layout() {
   const allNav = getNavigationEntries(analysisMenus?.items ?? [])
   const navById = new Map(allNav.map(item => [item.id, item]))
   const layout = resolveNavLayout(prefs?.nav_layout, allNav, prefs?.nav_order)
-  const visibleLayout = visibleNavLayout(layout, allNav, prefs?.nav_hidden ?? [])
+  const marketNav = market === 'cn' ? allNav : allNav.filter(item =>
+    !item.extensionId || CN_ONLY_NAV.get(item.id) !== item.extensionId)
+  const visibleLayout = visibleNavLayout(layout, marketNav, prefs?.nav_hidden ?? [])
   const [groupOpen, setGroupOpen] = useState<Record<string, boolean>>(() => {
     try {
       const value = JSON.parse(localStorage.getItem('tf-nav-groups') || '{}')
@@ -586,6 +596,11 @@ export function Layout() {
   const realtimeProviderName = realtimeProvider && realtimeProvider !== 'tickflow'
     ? (findDataSource(dataSources, realtimeProvider)?.display_name || realtimeProvider)
     : null
+  const realtimeTitle = market === 'cn' ? '实时行情' : `${marketName}实时行情`
+  const showRealtimeControls = market === 'cn' || !realtimeUnavailable
+  const showRealtimeSetup = showRealtimeControls && realtimeUnavailable && !realtimeProviderName
+  const showRealtimeDetails = showRealtimeControls && !showRealtimeSetup
+  const showWatchlistLimitHint = market === 'cn' && isWatchlistMode && !dismissFreeHint && !realtimeProviderName
   const realtimeToggleDisabled = toggleQuote.isPending || isPaused
   const realtimeActive = realtimeEnabled && isRunning && isTrading
   const realtimeStatusLabel = toggleQuote.isPending
@@ -704,7 +719,9 @@ export function Layout() {
 
   const renderNavItem = (entry: NavigationEntry, nested = false) => {
     const itemRail = railMode && !nested
-    const { to, label, icon: Icon, badge, arch } = entry
+    const { to, icon: Icon, badge, arch } = entry
+    const label = market !== 'cn' && to === '/limit-ladder' && entry.extensionId === 'official.limit-ladder'
+      ? '强度梯队' : entry.label
     const isWatchlistExpandable = to === '/watchlist' && groupsInNav && !itemRail && watchlistGroups.length > 0
     return (
       <div key={to}>
@@ -893,7 +910,7 @@ export function Layout() {
             />
           </nav>
 
-          {railMode ? (
+          {railMode && showRealtimeControls && (
             <div className="tsp-sidebar-rail-market">
               <button
                 type="button"
@@ -910,12 +927,13 @@ export function Layout() {
                 <span className={`absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full ${realtimeIndicatorClass}`} aria-hidden="true" />
               </button>
             </div>
-          ) : (
-            <section className="tsp-sidebar-market" aria-label="实时行情">
-              {realtimeUnavailable && !realtimeProviderName ? (
+          )}
+          {!railMode && (
+            <section className="tsp-sidebar-market" aria-label={showRealtimeControls ? realtimeTitle : undefined}>
+              {showRealtimeSetup && (
                 <>
                   <div className="flex items-center justify-between gap-2">
-                    <span className="tsp-sidebar-market-title">{market === 'cn' ? '实时行情' : 'A股实时行情'}</span>
+                    <span className="tsp-sidebar-market-title">{realtimeTitle}</span>
                     <span className="tsp-sidebar-note text-[11px]">不可用</span>
                   </div>
                   <Link
@@ -926,12 +944,13 @@ export function Layout() {
                     <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
                   </Link>
                 </>
-              ) : (
+              )}
+              {showRealtimeDetails && (
                 <div className="flex items-center gap-2">
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
                       <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${realtimeIndicatorClass}`} aria-hidden="true" />
-                      <span className="tsp-sidebar-market-title">{market === 'cn' ? '实时行情' : `${market === 'hk' ? '港股' : '美股'}实时行情`}</span>
+                      <span className="tsp-sidebar-market-title">{realtimeTitle}</span>
                     </div>
                     <div className="mt-1 flex min-w-0 items-center gap-1 text-[11px] leading-tight">
                       <span className="tsp-sidebar-note truncate" title={realtimeProviderName ?? undefined}>{realtimeProviderName || realtimeModeLabel}</span>
@@ -964,27 +983,24 @@ export function Layout() {
                 </div>
               )}
 
-              {realtimeEnabled
-                && (!realtimeUnavailable || realtimeProviderName)
-                && (isPaused || (isWatchlistMode && !dismissFreeHint && !realtimeProviderName))
-                && (
-                  <div className="tsp-sidebar-warning mt-2 space-y-1 text-[11px] leading-snug">
-                    {isWatchlistMode && !dismissFreeHint && !realtimeProviderName && (
-                      <div className="flex items-start gap-1">
-                        <span className="flex-1">自选实时模式监控前 5 只，全市场实时依赖数据源支持</span>
-                        <button
-                          type="button"
-                          onClick={() => setDismissFreeHint(true)}
-                          className="tsp-sidebar-icon-button tsp-sidebar-dismiss"
-                          title="关闭提示"
-                        >
-                          <X className="h-3 w-3" aria-hidden="true" />
-                        </button>
-                      </div>
-                    )}
-                    {isPaused && <div>数据同步运行中，实时行情已临时暂停</div>}
-                  </div>
-                )}
+              {showRealtimeDetails && realtimeEnabled && (isPaused || showWatchlistLimitHint) && (
+                <div className="tsp-sidebar-warning mt-2 space-y-1 text-[11px] leading-snug">
+                  {showWatchlistLimitHint && (
+                    <div className="flex items-start gap-1">
+                      <span className="flex-1">自选实时模式监控前 5 只，全市场实时依赖数据源支持</span>
+                      <button
+                        type="button"
+                        onClick={() => setDismissFreeHint(true)}
+                        className="tsp-sidebar-icon-button tsp-sidebar-dismiss"
+                        title="关闭提示"
+                      >
+                        <X className="h-3 w-3" aria-hidden="true" />
+                      </button>
+                    </div>
+                  )}
+                  {isPaused && <div>数据同步运行中，实时行情已临时暂停</div>}
+                </div>
+              )}
               {(market !== 'cn' || (!isWatchlistMode && (!realtimeUnavailable || !!realtimeProviderName))) && (
                 <SidebarIndexQuotes rows={sidebarIndexQuotes?.rows} items={sidebarIndexes} />
               )}

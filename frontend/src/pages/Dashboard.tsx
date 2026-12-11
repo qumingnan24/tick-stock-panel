@@ -19,7 +19,7 @@ import { scoreColor, quoteAge } from '@/components/dashboard/shared'
 import { DashboardGrid } from '@/components/dashboard/DashboardGrid'
 import { AddWidgetPanel } from '@/components/dashboard/AddWidgetPanel'
 import { useDashboardLayout } from '@/components/dashboard/useDashboardLayout'
-import { DEFAULT_LAYOUT, widgetDef, type DashboardPreviewSource, type WidgetCtx } from '@/components/dashboard/registry'
+import { DEFAULT_LAYOUT, widgetDef, widgetSupportsMarket, type DashboardPreviewSource, type WidgetCtx } from '@/components/dashboard/registry'
 import { cloneItems, GRID_COLS, type WidgetType } from '@/components/dashboard/layout'
 
 /** 兼容旧后端的预热标志; 同步/自动修复也会使统计暂不可用。 */
@@ -66,13 +66,13 @@ export function Dashboard() {
   /** 追加组件: 放到当前布局最底部; ext-link 用唯一 id 支持多实例 */
   const addDashWidget = useCallback((t: WidgetType, props?: Record<string, string>) => {
     const def = widgetDef(t)
-    if (!def) return
+    if (!def || !widgetSupportsMarket(def, market)) return
     // 内置组件单实例: 已存在则忽略
     if (t !== 'ext-link' && dashItems.some(it => it.t === t)) return
     const maxY = dashItems.reduce((m, it) => Math.max(m, it.y + it.h), 0)
     const id = t === 'ext-link' ? `ext-link-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}` : t
     setDashItems([...dashItems, { i: id, t, x: 0, y: maxY, w: Math.min(def.defW, GRID_COLS), h: def.defH, p: props }])
-  }, [dashItems, setDashItems])
+  }, [dashItems, market, setDashItems])
   // 首次使用(无数据 + 未完成引导)自动弹窗: 同一会话只弹一次
   const [showWelcomeModal, setShowWelcomeModal] = useState(false)
   // 统计暂不可用时持续重查, 同步/自动修复结束后恢复真实统计并停止轮询。

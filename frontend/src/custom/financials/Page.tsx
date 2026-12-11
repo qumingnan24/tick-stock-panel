@@ -3,6 +3,8 @@ import { Link } from 'react-router-dom'
 import { RefreshCw, Download, Lock, Loader2, X, Search, FileText, Database, Clock, CheckCircle2, Hourglass, Lightbulb, ExternalLink, ChartPie } from 'lucide-react'
 import { PageHeader } from '@/components/PageHeader'
 import { EmptyState } from '@/components/EmptyState'
+import { MarketNotSupportedHint } from '@/components/MarketNotSupported'
+import { useMarket } from '@/lib/market'
 import { useCapabilities, useCapabilityMatrix } from '@/lib/useSharedQueries'
 import { routeCapUsable } from '@/lib/capability-labels'
 import { useFinancialStatus, useFinancialSync } from '@/lib/useFinancials'
@@ -31,6 +33,13 @@ const TABLE_ICON: Record<string, typeof FileText> = {
 }
 
 export function Financials() {
+  const { market } = useMarket()
+  return market === 'cn'
+    ? <FinancialsCn />
+    : <MarketNotSupportedHint pageName="财务概况" reason="当前财务数据仅覆盖 A 股" />
+}
+
+function FinancialsCn() {
   const { data: caps } = useCapabilities()
   const { data: matrix } = useCapabilityMatrix()
   const { data: status, isLoading } = useFinancialStatus()

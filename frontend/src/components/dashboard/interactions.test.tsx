@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { DEFAULT_LAYOUT, widgetDef, widgetLabel, type WidgetCtx } from './registry'
 import type { WidgetType } from './layout'
 import { AddWidgetPanel } from './AddWidgetPanel'
+import { DashboardGrid } from './DashboardGrid'
 import { api, type AlertEvent } from '@/lib/api'
 
 const first = { symbol: '600000.SH', name: '浦发银行' }
@@ -118,6 +119,150 @@ it('opens a leader separately from the sector constituents and falls back to the
   expect(host.querySelector('a[href="/industry-analysis"]')).not.toBeNull()
 })
 
+it.each([
+  { market: 'hk', width: 480 },
+  { market: 'us', width: 1200 },
+] as const)('removes incompatible cards in $market at $width px and restores them in A shares', async ({ market, width }) => {
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(width)
+  const items = DEFAULT_LAYOUT.filter(item => ['concept-rank', 'industry-rank', 'ladder', 'gainers'].includes(item.t))
+  const onItemsChange = vi.fn()
+  const renderGrid = () => render(<DashboardGrid ctx={ctx} items={items} onItemsChange={onItemsChange} editing={false} />)
+
+  await renderGrid()
+  expect(!!host.querySelector('.react-grid-layout')).toBe(width >= 768)
+  expect(host.textContent).toContain('概念热度')
+  expect(host.textContent).toContain('行业热度')
+
+  ctx.data.market = market
+  await renderGrid()
+  expect(host.textContent).not.toMatch(/概念|行业/)
+  expect(host.textContent).toContain('强度梯队')
+  expect(host.textContent).toContain('涨幅榜')
+
+  ctx.data.market = 'cn'
+  await renderGrid()
+  expect(host.textContent).toContain('概念热度')
+  expect(host.textContent).toContain('行业热度')
+  expect(onItemsChange).not.toHaveBeenCalled()
+})
+
+it('does not save grid compaction in the US editor and keeps hidden cards when removing a visible card', async () => {
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1200)
+  ctx.data.market = 'us'
+  const items = DEFAULT_LAYOUT.filter(item => item.t === 'concept-rank' || item.t === 'gainers')
+  const onItemsChange = vi.fn()
+  await render(<DashboardGrid ctx={ctx} items={items} onItemsChange={onItemsChange} editing />)
+
+  expect(onItemsChange).not.toHaveBeenCalled()
+  const buttons = host.querySelectorAll<HTMLButtonElement>('button[title="移除组件"]')
+  expect(buttons).toHaveLength(1)
+  await act(async () => buttons[0].click())
+  expect(onItemsChange).toHaveBeenCalledExactlyOnceWith([items[0]])
+})
+
+async function resizeRank(title: string, horizontalDelta: number) {
+  const heading = [...host.querySelectorAll('h3')].find(element => element.textContent === title)
+  const handle = heading?.closest('.react-grid-item')?.querySelector<HTMLElement>('.react-resizable-handle-e')
+  expect(handle).toBeTruthy()
+  const mouse = (type: string, clientX: number) => new MouseEvent(type, { bubbles: true, clientX, button: 0 })
+  await act(async () => handle!.dispatchEvent(mouse('mousedown', 150)))
+  if (horizontalDelta) await act(async () => document.dispatchEvent(mouse('mousemove', 150 + horizontalDelta)))
+  await act(async () => document.dispatchEvent(mouse('mouseup', 150 + horizontalDelta)))
+}
+
+it('saves a resized US card while reserving the A-share card coordinates', async () => {
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1200)
+  ctx.data.market = 'us'
+  const concept = DEFAULT_LAYOUT.find(item => item.t === 'concept-rank')!
+  const gainers = DEFAULT_LAYOUT.find(item => item.t === 'gainers')!
+  const items = [{ ...concept, x: 2, y: 0 }, { ...gainers, x: 0, y: 0 }]
+  const onItemsChange = vi.fn()
+  await render(<DashboardGrid ctx={ctx} items={items} onItemsChange={onItemsChange} editing />)
+
+  await resizeRank('涨幅榜', 100)
+  expect(onItemsChange).toHaveBeenCalledExactlyOnceWith([items[0], { ...items[1], w: 3, y: 9 }])
+})
+
+it('saves the visible drop row when dragging a compacted card horizontally in the US', async () => {
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1200)
+  vi.spyOn(HTMLElement.prototype, 'offsetParent', 'get').mockImplementation(function (this: HTMLElement) {
+    return this.parentElement
+  })
+  ctx.data.market = 'us'
+  const items = [
+    { i: 'losers', t: 'losers', x: 2, y: 0, w: 2, h: 10 },
+    { i: 'concept-rank', t: 'concept-rank', x: 0, y: 10, w: 4, h: 9 },
+    { i: 'gainers', t: 'gainers', x: 0, y: 19, w: 2, h: 7 },
+    { i: 'activity', t: 'activity', x: 6, y: 0, w: 2, h: 8 },
+    { i: 'turnover', t: 'turnover', x: 4, y: 8, w: 4, h: 7 },
+  ] satisfies Parameters<typeof DashboardGrid>[0]['items']
+  const onItemsChange = vi.fn()
+  await render(<DashboardGrid ctx={ctx} items={items} onItemsChange={onItemsChange} editing />)
+
+  const heading = [...host.querySelectorAll('h3')].find(element => element.textContent === '涨幅榜')
+  const card = heading?.closest('.react-grid-item')
+  expect(card).toBeTruthy()
+  const mouse = (type: string, clientX: number) => new MouseEvent(type, { bubbles: true, clientX, button: 0 })
+  await act(async () => card!.dispatchEvent(mouse('mousedown', 20)))
+  await act(async () => document.dispatchEvent(mouse('mousemove', 25)))
+  await act(async () => document.dispatchEvent(mouse('mousemove', 420)))
+  await act(async () => document.dispatchEvent(mouse('mouseup', 420)))
+
+  expect(onItemsChange).toHaveBeenCalledExactlyOnceWith(items.map(item =>
+    item.i === 'gainers' ? { ...item, x: 4, y: 0 } : item))
+})
+
+it('restores the shown layout when a drag lands entirely in a reserved A-share position', async () => {
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1200)
+  vi.spyOn(HTMLElement.prototype, 'offsetParent', 'get').mockImplementation(function (this: HTMLElement) {
+    return this.parentElement
+  })
+  ctx.data.market = 'us'
+  const items = [
+    { i: 'concept-rank', t: 'concept-rank', x: 0, y: 0, w: 3, h: 7 },
+    { i: 'gainers', t: 'gainers', x: 4, y: 0, w: 2, h: 7 },
+    { i: 'monitor', t: 'monitor', x: 0, y: 7, w: 5, h: 7 },
+    { i: 'losers', t: 'losers', x: 0, y: 14, w: 2, h: 7 },
+  ] satisfies Parameters<typeof DashboardGrid>[0]['items']
+  const onItemsChange = vi.fn()
+  await render(<DashboardGrid ctx={ctx} items={items} onItemsChange={onItemsChange} editing />)
+
+  const losers = () => [...host.querySelectorAll('h3')].find(heading => heading.textContent === '跌幅榜')!
+    .closest<HTMLElement>('.react-grid-item')!
+  const initialPosition = losers().style.transform
+  vi.spyOn(losers(), 'getBoundingClientRect').mockReturnValue({ left: 6, top: 538 } as DOMRect)
+  const mouse = (type: string, clientY: number) => new MouseEvent(type, { bubbles: true, clientX: 20, clientY, button: 0 })
+  await act(async () => losers().dispatchEvent(mouse('mousedown', 560)))
+  await act(async () => document.dispatchEvent(mouse('mousemove', 550)))
+  await act(async () => document.dispatchEvent(mouse('mousemove', 28)))
+  await act(async () => document.dispatchEvent(mouse('mouseup', 28)))
+
+  expect(onItemsChange).not.toHaveBeenCalled()
+  expect(losers().style.transform).toBe(initialPosition)
+})
+
+it.each([
+  { title: '成交额榜', distance: 0, resizedIndex: null },
+  { title: '成交额榜', distance: 100, resizedIndex: 3 },
+  { title: '涨幅榜', distance: 100, resizedIndex: 2 },
+])('keeps saved vertical positions when resizing $title by $distance px in the US market', async ({ title, distance, resizedIndex }) => {
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1200)
+  ctx.data.market = 'us'
+  const items = [
+    { i: 'losers', t: 'losers', x: 3, y: 0, w: 2, h: 10 },
+    { i: 'concept-rank', t: 'concept-rank', x: 0, y: 10, w: 5, h: 9 },
+    { i: 'gainers', t: 'gainers', x: 0, y: 19, w: 2, h: 7 },
+    { i: 'turnover', t: 'turnover', x: 8, y: 0, w: 2, h: 10 },
+  ] satisfies Parameters<typeof DashboardGrid>[0]['items']
+  const onItemsChange = vi.fn()
+  await render(<DashboardGrid ctx={ctx} items={items} onItemsChange={onItemsChange} editing />)
+
+  await resizeRank(title, distance)
+  if (resizedIndex !== null) expect(onItemsChange).toHaveBeenCalledExactlyOnceWith(items.map((item, index) =>
+    index === resizedIndex ? { ...item, w: 3 } : item))
+  else expect(onItemsChange).not.toHaveBeenCalled()
+})
+
 it.each(['hk', 'us'] as const)('%s保留组件ID但使用强度语义和未知指标', async market => {
   ctx.data.market = market
   ctx.score = null
@@ -127,7 +272,7 @@ it.each(['hk', 'us'] as const)('%s保留组件ID但使用强度语义和未知�
   ctx.data.trend.above_ma5_pct = null
   ctx.data.trend.above_ma20_pct = null
   ctx.data.trend.above_ma60_pct = null
-  await render(<>{widget('kpi')}{widget('trend')}{widget('ladder')}{widget('radar')}{widget('concept-rank')}{widget('industry-rank')}</>)
+  await render(<>{widget('kpi')}{widget('trend')}{widget('ladder')}{widget('radar')}</>)
   expect(host.textContent).toContain('强度梯队')
   expect(host.textContent).toContain('暂不计算情绪')
   expect(host.textContent).not.toMatch(/涨停梯队|炸板|跌停|2板以上|NaN|—%|null/)
@@ -145,13 +290,13 @@ it('缺失涨跌幅作为未知显示，不扩大平盘区间', async () => {
   expect(host.querySelector<HTMLElement>('[title="涨跌幅未知"]')?.style.width).toBe('50%')
 })
 
-it('港股添加组件面板使用市场标签，添加的组件ID不变', async () => {
+it.each(['hk', 'us'] as const)('%s添加组件面板只显示适用组件，梯队组件ID保持一致', async market => {
   const onAdd = vi.fn()
-  await render(<AddWidgetPanel market="hk" placedTypes={new Set()} onAdd={onAdd} />)
+  await render(<AddWidgetPanel market={market} placedTypes={new Set()} onAdd={onAdd} />)
   await act(async () => host.querySelector<HTMLButtonElement>('button')!.click())
   const ladder = [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === '强度梯队')!
   expect(ladder).toBeDefined()
-  expect(document.body.textContent).not.toContain('涨停梯队')
+  expect(document.body.textContent).not.toMatch(/涨停梯队|概念|行业/)
   await act(async () => ladder.click())
   expect(onAdd).toHaveBeenCalledWith('ladder')
 })

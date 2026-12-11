@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Layout } from './Layout'
@@ -11,11 +11,15 @@ import { storage } from '@/lib/storage'
 import type { ColumnConfig } from '@/lib/stock-info-fields'
 import { toast } from '@/components/Toast'
 import { MarketProvider } from '@/lib/market'
+import { IconData } from '@/components/BrandIcons'
+import { StockAnalysis } from '@/custom/stock-analysis/Page'
+import { Financials } from '@/custom/financials/Page'
 
 const layoutMocks = vi.hoisted(() => ({
   desktop: true,
   prefs: {} as Partial<Preferences>,
   latestVersion: null as string | null,
+  navigation: [] as ReturnType<typeof import('@/extensions/registry').getFrontendExtensionNavigation>,
 }))
 
 vi.mock('@/lib/api', () => ({ api: {
@@ -41,6 +45,9 @@ vi.mock('@/lib/api', () => ({ api: {
   miningRuns: vi.fn(async () => ({ items: [] })),
   intradayRefresh: vi.fn(async () => ({})),
   updateStockInfoBarLayout: vi.fn(),
+  capabilities: vi.fn(async () => ({ label: '', capabilities: {} })),
+  financialStatus: vi.fn(async () => ({ available: false, syncing: false, tables: {}, last_sync: {} })),
+  stockAnalysisReportsList: vi.fn(async () => ({ reports: [] })),
 } }))
 vi.mock('@/lib/useSharedQueries', async importOriginal => ({
   ...await importOriginal<typeof import('@/lib/useSharedQueries')>(),
@@ -58,7 +65,7 @@ vi.mock('@/lib/updateCheck', () => ({
     : { status: 'latest', info: null },
 }))
 vi.mock('@/lib/useMediaQuery', () => ({ useIsDesktop: () => layoutMocks.desktop }))
-vi.mock('@/extensions/registry', () => ({ getFrontendExtensionNavigation: () => [] }))
+vi.mock('@/extensions/registry', () => ({ getFrontendExtensionNavigation: () => layoutMocks.navigation }))
 vi.mock('@/extensions/ExtensionSlot', () => ({ ExtensionSlot: () => null }))
 vi.mock('@/components/Toast', () => ({ ToastContainer: () => null, toast: vi.fn() }))
 vi.mock('@/components/AlertToast', () => ({ AlertToastContainer: () => null }))
@@ -72,9 +79,10 @@ let root: Root
 let client: QueryClient
 
 it('switches the sidebar quote status, indices and worker lease with the selected market', async () => {
+  layoutMocks.prefs.realtime_quotes_enabled = true
   vi.mocked(api.quoteStatus).mockImplementation(async (market = 'cn') => ({
-    enabled: false, running: false, paused: false, is_trading_hours: false,
-    mode: 'watchlist', realtime_allowed: true, provider: market === 'us' ? 'foreign' : 'fuyao',
+    enabled: true, running: false, paused: false, is_trading_hours: false,
+    mode: 'watchlist', realtime_allowed: true, provider: market === 'us' ? 'tickflow' : 'fuyao',
   } as Awaited<ReturnType<typeof api.quoteStatus>>))
   await act(async () => root.render(<MemoryRouter><QueryClientProvider client={client}>
     <MarketProvider><Layout /></MarketProvider>
@@ -84,6 +92,8 @@ it('switches the sidebar quote status, indices and worker lease with the selecte
   await act(async () => us.click())
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
   expect(host.textContent).toContain('美股实时行情')
+  expect(host.querySelector('aside [role="switch"]')).not.toBeNull()
+  expect(host.textContent).not.toContain('前 5 只')
   expect(host.textContent).toContain('标普500')
   expect(host.textContent).not.toContain('上证指数')
   expect(api.quoteStatus).toHaveBeenCalledWith('us')
@@ -92,11 +102,118 @@ it('switches the sidebar quote status, indices and worker lease with the selecte
   expect(client.getQueryCache().find({ queryKey: QK.quoteStatusMarket('us'), exact: true })).toBeDefined()
 })
 
+it.each([
+  ['hk', '恒生指数', 'HSI'],
+  ['us', '标普500', 'SPX'],
+] as const)('keeps the %s index strip when realtime controls are unavailable', async (market, indexName, symbol) => {
+  storage.globalMarket.set(market)
+  client.setQueryData(QK.marketIndicesList(market), { results: [{ symbol, name: indexName }] })
+  await act(async () => root.render(<MemoryRouter><QueryClientProvider client={client}>
+    <MarketProvider><Layout /></MarketProvider>
+  </QueryClientProvider></MemoryRouter>))
+
+  expect(host.querySelector(`aside [aria-label="市场指数"] a[href="/indices?symbol=${symbol}"]`)?.textContent).toContain(indexName)
+  expect(host.querySelector('aside .tsp-sidebar-market-title')).toBeNull()
+  expect(host.querySelector('aside [role="switch"]')).toBeNull()
+  expect(host.textContent).not.toContain('配置实时行情数据源')
+})
+
+it('omits the realtime switch in rail mode when the selected market has no realtime capability', async () => {
+  storage.globalMarket.set('us')
+  localStorage.setItem('tf-nav-state', 'rail')
+  await act(async () => root.render(<MemoryRouter><QueryClientProvider client={client}>
+    <MarketProvider><Layout /></MarketProvider>
+  </QueryClientProvider></MemoryRouter>))
+
+  expect(host.querySelector('aside [role="switch"]')).toBeNull()
+})
+
+it.each(['港股', '美股'])('filters only incompatible official navigation in %s and restores the saved A-share layout', async foreignLabel => {
+  const cnOnly = [
+    { id: 'stock-analysis', label: '个股指标' },
+    { id: 'concept-analysis', label: '概念板块' },
+    { id: 'industry-analysis', label: '行业板块' },
+    { id: 'financials', label: '财务概况' },
+    { id: 'paper', label: '模拟盘' },
+  ]
+  layoutMocks.navigation = [
+    ...cnOnly.map(item => ({ ...item, extensionId: `official.${item.id}` })),
+    { id: 'limit-ladder', label: '连板梯队', extensionId: 'official.limit-ladder' },
+    { id: 'company-research', label: '自定义研究', extensionId: 'company.research' },
+  ].map(item => ({ ...item, icon: IconData, routeId: item.id,
+    route: { id: item.id, path: `/${item.id}` as const, component: () => null, extensionId: item.extensionId },
+  }))
+  layoutMocks.prefs = { ...layoutMocks.prefs, nav_hidden: ['/factors'],
+    ui_prefs: { nav_groups: JSON.stringify({ 'group:cn': true, 'group:mixed': true }) },
+    nav_layout: { v: 1, items: [
+      { type: 'page', id: '/' },
+      { type: 'page', id: '/stock-analysis' },
+      { type: 'group', id: 'group:cn', label: 'A股分析', children: [
+        { type: 'page', id: '/concept-analysis' }, { type: 'page', id: '/financials' },
+      ] },
+      { type: 'group', id: 'group:mixed', label: '研究工具', children: [
+        { type: 'page', id: '/company-research' }, { type: 'page', id: '/industry-analysis' },
+        { type: 'page', id: '/limit-ladder' },
+      ] },
+    ] },
+  }
+  await act(async () => root.render(<MemoryRouter><QueryClientProvider client={client}>
+    <MarketProvider><Layout /></MarketProvider>
+  </QueryClientProvider></MemoryRouter>))
+
+  const nav = host.querySelector('nav[aria-label="主导航"]')!
+  const visibleLinks = () => [...nav.querySelectorAll<HTMLAnchorElement>('a')].map(link => link.getAttribute('href'))
+  const savedLinks = visibleLinks()
+  for (const { id } of cnOnly) expect(savedLinks).toContain(`/${id}`)
+  expect(savedLinks).not.toContain('/factors')
+
+  const marketButtons = [...host.querySelectorAll<HTMLButtonElement>('[aria-label="股票市场"] button')]
+  await act(async () => marketButtons.find(button => button.textContent === foreignLabel)!.click())
+
+  for (const { id } of cnOnly) expect(visibleLinks()).not.toContain(`/${id}`)
+  expect(nav.querySelector('button[aria-label="A股分析"]')).toBeNull()
+  expect(nav.querySelector('button[aria-label="研究工具"]')?.getAttribute('aria-expanded')).toBe('true')
+  expect(nav.querySelector('a[href="/limit-ladder"]')?.textContent).toContain('强度梯队')
+  expect(nav.querySelector('a[href="/company-research"]')?.textContent).toContain('自定义研究')
+  expect(visibleLinks()).not.toContain('/factors')
+
+  await act(async () => marketButtons.find(button => button.textContent === 'A股')!.click())
+  expect(visibleLinks()).toEqual(savedLinks)
+  expect(nav.querySelector('a[href="/limit-ladder"]')?.textContent).toContain('连板梯队')
+})
+
+it.each([
+  ['/stock-analysis', <StockAnalysis />, '个股分析', 'stockAnalysisReportsList'],
+  ['/financials', <Financials />, '财务概况', 'financialStatus'],
+] as const)('keeps the %s URL usable without mounting A-share data on a foreign market', async (path, page, title, request) => {
+  storage.globalMarket.set('us')
+  await act(async () => root.render(<MemoryRouter initialEntries={[path]}><QueryClientProvider client={client}>
+    <MarketProvider><Routes><Route element={<Layout />}><Route path={path} element={page} /></Route></Routes></MarketProvider>
+  </QueryClientProvider></MemoryRouter>))
+
+  const main = host.querySelector('main')!
+  expect(main.textContent).toContain('暂不支持')
+  expect(api[request]).not.toHaveBeenCalled()
+
+  const switchToCn = [...main.querySelectorAll('button')].find(button => button.textContent?.trim() === '切换到 A 股')!
+  await act(async () => switchToCn.click())
+  expect(main.querySelector('h1')?.textContent).toBe(title)
+  expect(api[request]).toHaveBeenCalledOnce()
+
+  const switchToHk = [...host.querySelectorAll<HTMLButtonElement>('[aria-label="股票市场"] button')]
+    .find(button => button.textContent === '港股')!
+  await act(async () => switchToHk.click())
+  expect(main.querySelector('h1')).toBeNull()
+  expect(main.textContent).toContain('暂不支持')
+  expect(main.textContent).toContain('港股')
+})
+
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   vi.clearAllMocks()
   layoutMocks.desktop = true
   layoutMocks.latestVersion = null
+  layoutMocks.navigation = []
   layoutMocks.prefs = { realtime_data_provider: 'fuyao', realtime_quotes_enabled: false }
   vi.mocked(api.quoteStatus).mockResolvedValue({ enabled: false, running: false, paused: false,
     is_trading_hours: false, mode: 'none', realtime_allowed: false } as Awaited<ReturnType<typeof api.quoteStatus>>)
