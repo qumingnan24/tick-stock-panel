@@ -80,6 +80,30 @@ afterEach(async () => {
   vi.useRealTimers()
 })
 
+it('美股快照跨北京午夜时仍按纽约时间显示报价延迟，并保留分时图', async () => {
+  const symbol = 'AAPL.US'
+  const checkedAt = Date.parse('2026-12-15T00:05:00+08:00')
+  vi.setSystemTime(checkedAt)
+  vi.stubGlobal('fetch', vi.fn(async () => new Response('{}')))
+  vi.spyOn(api, 'watchlistList').mockResolvedValue({ symbols: [{ symbol, added_at: daily[0].date }] })
+  vi.spyOn(api, 'watchlistGroups').mockResolvedValue({ groups: [] })
+  vi.spyOn(api, 'klineDailyBatch').mockResolvedValue({ data: { [symbol]: daily } })
+  vi.spyOn(api, 'klineMinuteBatch').mockResolvedValue({ data: { [symbol]: minute } })
+  vi.spyOn(api, 'watchlistEnriched').mockResolvedValue({
+    as_of: '2026-12-14', elapsed_ms: 0, rows: [{
+      symbol, asset_type: 'stock', close: 339.28, date: '2026-12-14',
+      quote_freshness: {
+        state: 'delayed', message: '行情更新延迟', data_date: '2026-12-14',
+        quote_ts: checkedAt - 900_000, checked_at: checkedAt, max_age_ms: 90_000,
+      },
+    }],
+  })
+  await act(async () => root.render(<MemoryRouter><QueryClientProvider client={client}><Watchlist /></QueryClientProvider></MemoryRouter>))
+  await settle()
+  expect(host.textContent).toContain('更新延迟 · 10:50:00')
+  expect(host.querySelector('[data-chart="minute"]')?.textContent).toBe('2')
+})
+
 it.each([1, 65])('loads both charts after a quick add to %i existing rows while enriched is delayed and polling is off', async count => {
   const entries = Array.from({ length: count }, (_, i) => `${600000 + i}.SH`)
   const list = () => ({ symbols: entries.map(symbol => ({ symbol, added_at: '2026-11-04' })) })

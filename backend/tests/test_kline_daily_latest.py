@@ -320,3 +320,117 @@ def test_get_daily_default_end_is_beijing_today(monkeypatch) -> None:
     assert captured, "应查询日K"
     _start, end = captured[0]
     assert end == BJ, f"窗口右端必须是北京日期 {BJ}, 实际 {end} (服务器本地 {date.today()})"
+
+
+def _market_snapshot(day: date, symbol: str = "AAPL.US") -> pl.DataFrame:
+    return pl.DataFrame({
+        "symbol": [symbol],
+        "date": [day],
+        "open": [220.0],
+        "high": [225.0],
+        "low": [219.0],
+        "close": [224.5],
+        "prev_close": [221.0],
+        "change_pct": [0.0158],
+        "volume": [5_000_000.0],
+        "amount": [1_100_000_000.0],
+        "quote_ts": [1_700_000_000_000.0],
+    })
+
+
+class _FakeMarketQuoteService:
+    def __init__(self, frames: dict[str, pl.DataFrame]) -> None:
+        self._frames = frames
+
+    def get_market_stock_quotes(self, market: str, symbols: list[str] | None = None) -> pl.DataFrame:
+        frame = self._frames.get(market, pl.DataFrame())
+        if symbols is not None and not frame.is_empty():
+            return frame.filter(pl.col("symbol").is_in(symbols))
+        return frame
+
+
+def _market_request(frame: pl.DataFrame):
+    from types import SimpleNamespace
+
+    qs = _FakeMarketQuoteService({"us": frame})
+    return SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(repo=None, quote_service=qs)))
+
+
+def test_foreign_live_candle_injects_today_snapshot(monkeypatch) -> None:
+    """港美股当日快照注入为当日实时蜡烛, 事件列按无涨跌停语义清空。"""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from app import markets
+    from app.api import kline as kline_api
+
+    us_today = date(2026, 3, 2)
+    monkeypatch.setattr(
+        markets,
+        "market_now",
+        lambda market, now=None: datetime(2026, 3, 2, 10, 0, tzinfo=ZoneInfo("America/New_York")),
+    )
+    row = kline_api._latest_live_candle(
+        _market_request(_market_snapshot(us_today)), "AAPL.US", "stock",
+    )
+    assert row is not None
+    assert row["close"] == 224.5
+    assert row["date"] == str(us_today)
+    assert row["is_live"] is True
+    assert row["quote_ts"] == 1_700_000_000_000.0
+    for key in ("raw_low", "raw_close", "limit_down_price", "signal_limit_down",
+                "signal_limit_down_recovery", "signal_limit_up", "signal_broken_limit_up"):
+        assert row[key] is None
+    assert row["consecutive_limit_ups"] == 0
+
+
+def test_foreign_live_candle_skips_stale_snapshot(monkeypatch) -> None:
+    """快照不是所属市场当日时不注入, 保留历史日K。"""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from app import markets
+    from app.api import kline as kline_api
+
+    monkeypatch.setattr(
+        markets,
+        "market_now",
+        lambda market, now=None: datetime(2026, 3, 2, 8, 0, tzinfo=ZoneInfo("America/New_York")),
+    )
+    row = kline_api._latest_live_candle(
+        _market_request(_market_snapshot(date(2026, 2, 27))), "AAPL.US", "stock",
+    )
+    assert row is None
+
+
+def test_daily_latest_returns_foreign_market_snapshot(monkeypatch) -> None:
+    """个股详情日 K 增量接口按标的推断市场, 读取对应市场内存快照。"""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from app import markets
+    from app.api import kline as kline_api
+
+    us_today = date(2026, 3, 2)
+    monkeypatch.setattr(
+        markets,
+        "market_now",
+        lambda market, now=None: datetime(2026, 3, 2, 11, 0, tzinfo=ZoneInfo("America/New_York")),
+    )
+    monkeypatch.setattr(kline_api, "cn_today", lambda: BJ)
+
+    repo = _FakeRepo(asset_type="stock")
+    app = FastAPI()
+    app.include_router(router)
+    app.state.repo = repo
+    app.state.quote_service = _FakeMarketQuoteService({"us": _market_snapshot(us_today)})
+    client = TestClient(app)
+
+    response = client.get("/api/kline/daily/latest", params={"symbol": "AAPL.US"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["source"] == "live"
+    assert body["row"]["symbol"] == "AAPL.US"
+    assert body["row"]["close"] == 224.5
+    assert body["row"]["date"] == str(us_today)

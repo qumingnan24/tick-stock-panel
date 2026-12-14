@@ -31,6 +31,7 @@ CAPABILITY_REGISTRY: list[dict] = [
         "label": "日K",
         "desc": "历史K线与实时覆写",
         "field": "daily_data_provider",
+        "foreign_routable": True,
         "default": "tickflow",
         "tf_tier": "none",
     },
@@ -39,6 +40,7 @@ CAPABILITY_REGISTRY: list[dict] = [
         "label": "除权因子",
         "desc": "前复权计算基准",
         "field": "adj_factor_provider",
+        "foreign_routable": True,
         "default": "tickflow",
         "tf_tier": "starter",
         # 独立路由 (曾经的「跟随日K」特殊值已下线: 每个能力单独配置,
@@ -48,7 +50,9 @@ CAPABILITY_REGISTRY: list[dict] = [
         "id": "realtime",
         "label": "实时行情",
         "desc": "全市场实时快照",
+        "foreign_desc": "按标的获取股票快照",
         "field": "realtime_data_provider",
+        "foreign_routable": True,
         "default": "tickflow",
         "tf_tier": "starter",
         "tf_foreign_tier": "free",
@@ -147,13 +151,13 @@ def _display_of(sources: list[dict], name: str) -> str:
 def provider_supports_market(name: str, dataset: str, market: str) -> bool:
     if market == "cn" or name == "tickflow":
         return True
-    if name in {"fuyao", "tdxquant"}:
+    if name == "fuyao":
         return False
     try:
         provider = custom_sources.get_provider(name)
         declared = getattr(provider, "supported_markets", None)
         if isinstance(declared, dict):
-            declared = declared.get(dataset)
+            return market in declared.get(dataset, ())
         return declared is None or market in declared
     except (KeyError, ValueError):
         return False
@@ -165,6 +169,14 @@ def require_provider_market(name: str, dataset: str, market: str) -> None:
     label = get_market(market).label
     if not provider_supports_market(name, dataset, market):
         raise ValueError(f"数据源 {name} 不支持{label}{dataset}，请在数据页配置该市场的数据源")
+
+
+def foreign_route_fields(daily_provider: str) -> dict[str, str]:
+    """港美股可独立配置的字段。TickFlow 日K直接提供前复权投影。"""
+    return {
+        cap["field"]: cap["id"] for cap in CAPABILITY_REGISTRY
+        if cap.get("foreign_routable") and (cap["id"] != "adj_factor" or daily_provider != "tickflow")
+    }
 
 
 def build_capability_matrix(current: dict[str, str], tickflow_tier: str = "none", market: str = "cn") -> dict:
@@ -182,11 +194,12 @@ def build_capability_matrix(current: dict[str, str], tickflow_tier: str = "none"
     tier_base = _tier_base(tickflow_tier)
     tier_rank = _TIER_RANK.get(tier_base, -1)
     sources = _declared_sources()
+    foreign_fields = foreign_route_fields(current.get("daily_data_provider", "tickflow")) if market != "cn" else None
 
     capabilities = []
     for cap in CAPABILITY_REGISTRY:
-        # field=None → 不可路由能力 (仅 TickFlow 提供, 无路由偏好), 生效源恒为默认
-        effective = current.get(cap["field"], cap["default"]) if cap["field"] else cap["default"]
+        field = cap["field"] if foreign_fields is None or cap["field"] in foreign_fields else None
+        effective = current.get(field, cap["default"]) if field else cap["default"]
         required_tier = cap.get("tf_foreign_tier", cap["tf_tier"]) if market != "cn" else cap["tf_tier"]
         tf_available = tier_rank >= _TIER_RANK[required_tier]
         candidates: list[dict] = []
@@ -204,7 +217,7 @@ def build_capability_matrix(current: dict[str, str], tickflow_tier: str = "none"
                 "status": s["status"],
                 "note": None if s["available"] else (s["status"] or "不可用"),
             }
-            if not provider_supports_market(s["name"], cap["id"], market):
+            if s["available"] and not provider_supports_market(s["name"], cap["id"], market):
                 entry.update(available=False, note="不支持所选市场", status="不支持所选市场")
                 pending.append(entry)
                 continue
@@ -213,8 +226,8 @@ def build_capability_matrix(current: dict[str, str], tickflow_tier: str = "none"
         capabilities.append({
             "id": cap["id"],
             "label": cap["label"],
-            "desc": cap["desc"],
-            "field": cap["field"],
+            "desc": cap.get("foreign_desc", cap["desc"]) if market != "cn" else cap["desc"],
+            "field": field,
             "default": cap["default"],
             "tf_tier": required_tier,
             "tf_available": tf_available,

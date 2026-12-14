@@ -10,6 +10,7 @@ from app.services.index_const import CORE_INDEX_SYMBOLS
 
 @pytest.fixture
 def market(monkeypatch, tmp_path):
+    monkeypatch.setattr(preferences, "load", lambda: {})
     monkeypatch.setattr(watchlist, "list_symbols", lambda: [
         {"symbol": "000985.SH"}, {"symbol": "159558.SZ"}, {"symbol": "600519.SH"},
     ])

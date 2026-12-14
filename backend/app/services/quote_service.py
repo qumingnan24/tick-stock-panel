@@ -355,8 +355,8 @@ class QuoteService:
         self._quote_demand = QuoteDemand()
         self._market_quotes: dict[str, tuple[tuple, pl.DataFrame, float]] = {}
         self._market_indices: dict[str, pl.DataFrame] = {}
-        self._market_quote_errors: dict[str, str] = {}
-        self._market_quote_completed: dict[str, float] = {}
+        self._market_quote_errors: dict[str, tuple[tuple, str]] = {}
+        self._market_quote_completed: dict[str, tuple[tuple, float]] = {}
 
     # ================================================================
     # 生命周期
@@ -734,9 +734,10 @@ class QuoteService:
 
     def _market_status(self, market: str) -> dict:
         from app.data_providers.capabilities import provider_supports_market
-        from app.markets import is_realtime_session
+        from app.markets import get_market, is_realtime_session
         from app.services import preferences
 
+        stamp = preferences.data_source_stamp()
         provider = preferences.get_market_data_provider("realtime", market)
         if provider == "tickflow":
             from app.data_providers.capabilities import build_capability_matrix
@@ -750,35 +751,36 @@ class QuoteService:
             allowed = custom.provider_has_dataset(provider, "realtime") and provider_supports_market(provider, "realtime", market)
         with self._lock:
             cached = self._market_quotes.get(market)
-            fetched_at = cached[2] if cached else None
-            error = self._market_quote_errors.get(market)
+            if cached and cached[0] != stamp:
+                cached = None
+            failure = self._market_quote_errors.get(market)
             indices = self._market_indices.get(market)
-        frame = self.get_market_stock_quotes(market)
+        frame = cached[1] if cached else None
+        fetched_at = cached[2] if cached else None
+        error = failure[1] if failure and failure[0] == stamp else None
         trading = is_realtime_session(market)
         return {
             "market": market, "provider": provider, "enabled": self._enabled, "running": self._running,
             "paused": self._paused, "mode": "watchlist" if allowed else "none", "realtime_allowed": allowed,
-            "interval_s": self._interval, "symbol_count": frame.height,
+            "interval_s": self._interval, "symbol_count": frame.height if frame is not None else 0,
             "index_symbol_count": indices.height if indices is not None else 0,
+            "latest_quote_ms": frame["quote_ts"].max() if frame is not None else None,
             "quote_age_ms": round(time.time() * 1000 - fetched_at) if fetched_at else None,
             "is_trading_hours": trading, "is_polling_window": trading,
             "market_phase": "trading" if trading else "closed", "last_fetch_ms": fetched_at,
-            "error": error if allowed else f"{provider} 未提供所选市场实时行情，请配置该市场数据源",
+            "error": error if allowed else f"{provider} 无法提供{get_market(market).label}实时行情，请检查该市场的数据源配置",
         }
 
     def _fetch_foreign_quotes(self, market: str) -> None:
         from httpx import HTTPError
 
         from app.data_providers.capabilities import require_provider_market
-        from app.markets import market_now, market_of
+        from app.markets import get_market, market_now, market_of
         from app.services import preferences
 
         if not self._repo or self._paused:
             return
         with self._fetch_lock:
-            completed = self._market_quote_completed.get(market, 0)
-            if time.perf_counter() - completed < min(2., self._interval):
-                return
             stamp = preferences.data_source_stamp()
             wanted = set(self._quote_demand.symbols(self._repo.store.data_dir))
             engine = getattr(self._app_state, "monitor_engine", None) if self._app_state else None
@@ -787,6 +789,10 @@ class QuoteService:
                     if rule.get("market", "cn") == market and rule.get("enabled", True):
                         wanted.update(str(symbol) for symbol in rule.get("symbols", []) if symbol)
             symbols = sorted(symbol for symbol in wanted if market_of(symbol) == market)
+            key = (stamp, tuple(symbols))
+            completed = self._market_quote_completed.get(market)
+            if completed and completed[0] == key and time.perf_counter() - completed[1] < min(2., self._interval):
+                return
             provider_name = preferences.get_market_data_provider("realtime", market)
             fresh_frame = None
             try:
@@ -835,7 +841,9 @@ class QuoteService:
                         fresh_frame = frame.clone()
             except (OSError, RuntimeError, ValueError, TypeError, KeyError, HTTPError, pl.exceptions.PolarsError) as exc:
                 with self._lock:
-                    self._market_quote_errors[market] = f"{provider_name} 未能提供有效的{market}行情，请检查数据源权限、市场覆盖和标的代码"
+                    self._market_quote_errors[market] = (
+                        stamp, f"{provider_name} 未返回有效的{get_market(market).label}报价，请检查行情权限和标的代码",
+                    )
                 logger.warning("%s 行情拉取失败 (%s)", market, type(exc).__name__)
             try:
                 from app.services.index_sync_market import fetch_market_index_quotes
@@ -846,8 +854,8 @@ class QuoteService:
                         self._market_indices[market] = pl.DataFrame(rows)
             except (OSError, ValueError, KeyError, pl.exceptions.PolarsError) as exc:
                 logger.warning("%s 指数行情拉取失败 (%s)", market, type(exc).__name__)
-            self._market_quote_completed[market] = time.perf_counter()
-            if fresh_frame is not None and not fresh_frame.is_empty():
+            self._market_quote_completed[market] = (key, time.perf_counter())
+            if fresh_frame is not None and not fresh_frame.is_empty() and preferences.data_source_stamp() == stamp:
                 self._evaluate_foreign_monitors(market, fresh_frame)
         self._broadcast_quote_updated()
 

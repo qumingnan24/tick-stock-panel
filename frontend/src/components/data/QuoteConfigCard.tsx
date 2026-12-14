@@ -3,7 +3,10 @@ import { AnimatePresence, motion } from 'framer-motion'
 import { Activity, Settings } from 'lucide-react'
 import { Skeleton } from './Skeleton'
 
-export function QuoteConfigCard({ enabled, running, isTrading, lastFetchMs, intervalS, intervalMin, intervalMax, loading, onToggle, toggling, showIntervalEdit, onShowIntervalEdit, onIntervalChange }: {
+export function QuoteConfigCard({ source, error, latestQuoteMs, enabled, running, isTrading, lastFetchMs, intervalS, intervalMin, intervalMax, loading, onToggle, toggling, showIntervalEdit, onShowIntervalEdit, onIntervalChange }: {
+  source?: string
+  error?: string | null
+  latestQuoteMs?: number | null
   enabled: boolean
   running: boolean
   isTrading: boolean
@@ -18,13 +21,13 @@ export function QuoteConfigCard({ enabled, running, isTrading, lastFetchMs, inte
   onShowIntervalEdit: () => void
   onIntervalChange: (v: number) => void
 }) {
-  const statusColor = running && isTrading
+  const statusColor = error ? 'bg-warning' : running && isTrading
     ? 'bg-accent shadow-[0_0_6px_rgba(61,214,140,0.5)]'
     : enabled && running
       ? 'bg-warning/60'
       : 'bg-muted'
 
-  const statusText = !enabled
+  const statusText = error ? '行情不可用' : !enabled
     ? '已关闭'
     : !isTrading
       ? '非交易时段'
@@ -35,6 +38,7 @@ export function QuoteConfigCard({ enabled, running, isTrading, lastFetchMs, inte
   const lastFetchTime = lastFetchMs
     ? new Date(lastFetchMs).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' })
     : null
+  const delayMinutes = lastFetchMs && latestQuoteMs ? Math.round((lastFetchMs - latestQuoteMs) / 60_000) : 0
 
   return (
     <div className="rounded-card border border-border bg-surface p-4 relative">
@@ -67,6 +71,10 @@ export function QuoteConfigCard({ enabled, running, isTrading, lastFetchMs, inte
         </div>
       ) : (
         <div className="space-y-2">
+          {source && <div className="flex items-center justify-between gap-2 text-[11px]">
+            <span className="shrink-0 text-muted">行情来源</span>
+            <span className="truncate text-secondary" title={source}>{source}</span>
+          </div>}
           <div className="flex items-center justify-between text-[11px]">
             <span className="text-muted">状态</span>
             <div className="flex items-center gap-1.5">
@@ -95,6 +103,9 @@ export function QuoteConfigCard({ enabled, running, isTrading, lastFetchMs, inte
             <span className="text-muted">最后获取</span>
             <span className="font-mono text-secondary">{lastFetchTime ?? '—'}</span>
           </div>
+          {error ? <p role="alert" className="text-[11px] text-warning">{error}</p> : isTrading && delayMinutes >= 2 && (
+            <p className="text-[11px] text-warning">获取时最新报价延迟约 {delayMinutes} 分钟</p>
+          )}
         </div>
       )}
 

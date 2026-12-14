@@ -3,7 +3,27 @@
  */
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { api } from './api'
+import type { Market } from './market'
 import { QK } from './queryKeys'
+
+export function useUpdateMarketDataProviders() {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: async ({ market, providers }: { market: Exclude<Market, 'cn'>; providers: Record<string, string> }) => {
+      const matrix = await api.updateMarketDataProviders(market, providers)
+      if (matrix.market !== market) throw new Error('未能确认当前市场的数据源配置，请重新加载')
+      return matrix
+    },
+    onSuccess: async (matrix, { market, providers }) => {
+      const queryKey = QK.capabilityMatrixMarket(market)
+      await client.cancelQueries({ queryKey })
+      client.setQueryData(queryKey, matrix)
+      client.invalidateQueries({ queryKey: QK.quoteStatusMarket(market) })
+      if (providers.realtime_data_provider) client.invalidateQueries({ queryKey: ['watchlist-enriched'] })
+      if (providers.daily_data_provider || providers.adj_factor_provider) client.invalidateQueries({ queryKey: ['watchlist-prepare'] })
+    },
+  })
+}
 
 /** 切换实时行情 — Layout / Data 共用 */
 export function useToggleRealtimeQuotes(market = 'cn') {

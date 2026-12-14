@@ -27,10 +27,20 @@ export function useCapabilities() {
 export function useCapabilityMatrix(market = 'cn') {
   return useQuery({
     queryKey: market === 'cn' ? QK.capabilityMatrix : QK.capabilityMatrixMarket(market),
-    queryFn: () => market === 'cn' ? api.capabilityMatrix() : api.marketCapabilityMatrix(market),
+    queryFn: async () => {
+      if (market === 'cn') return api.capabilityMatrix()
+      const matrix = await api.marketCapabilityMatrix(market)
+      if (matrix.market !== market) throw new Error('未获取到当前市场的数据源配置，请检查后端版本')
+      return matrix
+    },
+    select: market === 'cn' ? undefined : selectForeignRoutes,
     // 矩阵仅在路由偏好/插件装卸时变化 (设置页会失效): 5 分钟新鲜度减少切页重拉
     staleTime: 5 * 60_000,
   })
+}
+
+function selectForeignRoutes(matrix: Awaited<ReturnType<typeof api.marketCapabilityMatrix>>) {
+  return { ...matrix, capabilities: matrix.capabilities.filter(route => route.field != null) }
 }
 
 /** 设置状态 — Layout / Data / Keys 共用 */

@@ -352,6 +352,47 @@ def test_snapshot_row_bad_refresh_time_falls_back(monkeypatch):
     assert rec["timestamp"] == 123456
 
 
+@pytest.mark.parametrize("received,refresh,expected", [
+    ("2026-12-14T23:06:06", "225101", "2026-12-14T22:51:01"),
+    ("2026-12-15T00:08:00", "235259", "2026-12-14T23:52:59"),
+    ("2026-07-07T00:19:00", "000354", "2026-07-07T00:03:54"),
+    ("2026-12-14T22:32:00", "050000", "2026-12-12T05:00:00"),
+])
+def test_us_snapshot_uses_provider_beijing_clock_and_share_units(monkeypatch, received, refresh, expected):
+    from app.markets import market_now
+
+    now = datetime.fromisoformat(received).replace(tzinfo=_BEIJING)
+    monkeypatch.setattr(tp.time, "time", now.timestamp)
+    fake = _FakeClient()
+    fake.snapshot_results = [{"AAPL.US": _snap_row(
+        Now="339.280", LastClose="338.650", Volume="3724165", Amount="126274.27", RefreshTime=refresh,
+    )}]
+    records = _provider(fake).get_realtime_symbols(["AAPL.US"])
+    assert fake.snapshot_calls == [["AAPL.US"]]
+    assert len(records) == 1
+    record = records[0]
+    quote = datetime.fromisoformat(expected).replace(tzinfo=_BEIJING)
+    assert record["timestamp"] == int(quote.timestamp() * 1000)
+    assert market_now("us", quote).weekday() < 5
+    assert record["last_price"] == 339.28 and record["prev_close"] == 338.65
+    assert record["volume"] == 3_724_165
+    assert record["amount"] == pytest.approx(1_262_742_700)
+    assert record["change_pct"] == pytest.approx(339.28 / 338.65 - 1)
+
+
+@pytest.mark.parametrize("fields", [
+    {"RefreshTime": None}, {"RefreshTime": ""}, {"RefreshTime": "250000"},
+    {"RefreshTime": "22510199"}, {"Now": "NaN"}, {"Now": "inf"}, {"Now": "0"}, {"Now": None},
+])
+def test_invalid_us_snapshot_does_not_fabricate_live_price_or_time(fields):
+    fake = _FakeClient()
+    fake.snapshot_results = [{"AAPL.US": _snap_row(**fields)}] * 2
+    provider = _provider(fake)
+    assert provider.get_realtime_symbols(["AAPL.US"]) == []
+    report = provider.test_dataset("realtime", ["AAPL.US"])
+    assert report["rows"] == 0 and report["preview"] == []
+
+
 def test_compact_date_accepts_iso_and_compact():
     assert tp._compact_date("20260924") == date(2026, 9, 24)
     assert tp._compact_date("2024-12-20 00:00:00") == date(2024, 12, 20)  # DataFrame 归一形态

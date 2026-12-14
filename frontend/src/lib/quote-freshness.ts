@@ -30,10 +30,11 @@ export function advanceQuoteFreshness(
   return resting ? { ...info, state: 'historical', message: '休盘行情，按最后有效时间显示' } : info
 }
 
-export function quoteFreshnessLabel(info: QuoteFreshness): string {
+export function quoteFreshnessLabel(info: QuoteFreshness, market: 'cn' | 'hk' | 'us' = 'cn'): string {
   const day = info.data_date?.slice(5) ?? ''
   const time = info.quote_ts == null ? '' : new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+    timeZone: market === 'us' ? 'America/New_York' : market === 'hk' ? 'Asia/Hong_Kong' : 'Asia/Shanghai',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
   }).format(info.quote_ts)
   switch (info.state) {
     case 'live': return time ? `更新 ${time}` : '实时行情'

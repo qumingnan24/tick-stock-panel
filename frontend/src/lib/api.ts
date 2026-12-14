@@ -3378,6 +3378,7 @@ export const api = {
       final_sync_done?: boolean
       final_sync_failed?: string | null
       last_fetch_ms: number | null
+      latest_quote_ms?: number | null
       provider?: string
       market?: string
       error?: string | null

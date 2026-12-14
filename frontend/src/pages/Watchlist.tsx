@@ -24,6 +24,7 @@ import { EmptyState } from '@/components/EmptyState'
 import { StockPreviewDialog } from '@/components/StockPreviewDialog'
 import { QuoteFreshnessBadge } from '@/components/QuoteFreshnessBadge'
 import { toNavItems, uniqueBy, type NavItem } from '@/lib/listNav'
+import { marketOfSymbol, useMarket } from '@/lib/market'
 import {
   DimensionMembersDialog,
   dimensionKindForSourceField,
@@ -608,7 +609,7 @@ const StockCard = React.memo(function StockCard({
           {name && (
             <span className="text-xs text-secondary truncate">{name}</span>
           )}
-          <QuoteFreshnessBadge freshness={r.quote_freshness} compact />
+          <QuoteFreshnessBadge freshness={r.quote_freshness} compact market={marketOfSymbol(r.symbol)} />
           {board && (
             <span className={`shrink-0 inline-flex items-center justify-center px-1 h-[16px] rounded text-[9px] font-bold leading-none ${board.color}`}>
               {board.label}
@@ -900,7 +901,8 @@ export function Watchlist() {
   const symbols = useMemo(() => list.data?.symbols.map(entry => entry.symbol) ?? [], [list.data?.symbols])
 
   // 实时行情状态 (提前到此处: 分时轮询判断需要 realtimeRunning)
-  const quoteStatus = useQuoteStatus()
+  const { market } = useMarket()
+  const quoteStatus = useQuoteStatus({ market })
   const realtimeRunning = quoteStatus.data?.running ?? false
 
   // 批量日k数据 (天数由列配置决定; 分组卡片视图不展示蜡烛, 挂起请求)。
@@ -1884,7 +1886,7 @@ export function Watchlist() {
                           ) : null}
                           {monitoredSymbols.has(r.symbol) && <span className="ml-2"><RealtimeDot /></span>}
                         </button>
-                        <QuoteFreshnessBadge freshness={r.quote_freshness} compact />
+                        <QuoteFreshnessBadge freshness={r.quote_freshness} compact market={marketOfSymbol(r.symbol)} />
                         {/* 删除入口：从分组移除 + 从自选移除(二次确认) + 移到顶部 */}
                         <div className="ml-auto pl-1 shrink-0">
                           {confirmRemove === r.symbol ? (

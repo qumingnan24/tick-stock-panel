@@ -621,6 +621,53 @@ def _latest_live_candle(
     """从内存缓存读取单只标的的当日实时 enriched 行。"""
 
     if asset_type == "stock":
+        from app.markets import market_of, market_now
+
+        market = market_of(symbol)
+        if market in ("hk", "us"):
+            # 港美股快照独立保存在内存, 仅当日有效快照注入为当日实时蜡烛
+            # (盘中/收盘后), 开市前保留上一交易日历史K, 不冒充前复权历史。
+            qs = getattr(request.app.state, "quote_service", None)
+            if not qs:
+                return None
+            try:
+                frame = qs.get_market_stock_quotes(market, [symbol])
+                if frame.is_empty():
+                    return None
+                q = frame.row(0, named=True)
+            except Exception:  # noqa: BLE001
+                return None
+            close_price = q.get("close")
+            quote_ts = q.get("quote_ts")
+            if not close_price or close_price <= 0 or not quote_ts:
+                return None
+            quote_date = q.get("date")
+            try:
+                if not isinstance(quote_date, date) or quote_date != market_now(market).date():
+                    return None
+            except Exception:  # noqa: BLE001
+                return None
+            raw_open = q.get("open")
+            raw_high = q.get("high")
+            raw_low = q.get("low")
+            live_row = {
+                "date": str(quote_date),
+                "symbol": symbol,
+                "open": raw_open if raw_open and raw_open > 0 else close_price,
+                "high": raw_high if raw_high and raw_high > 0 else close_price,
+                "low": raw_low if raw_low and raw_low > 0 else close_price,
+                "close": close_price,
+                "volume": q.get("volume"),
+                "amount": q.get("amount"),
+                "change_pct": q.get("change_pct"),
+                "quote_ts": quote_ts,
+                "is_live": True,
+            }
+            # 港美股无涨跌停/连板概念, 显式置空/置零避免残留旧标记。
+            for key in DAILY_CANDLE_EVENT_COLUMNS:
+                live_row[key] = None
+            live_row["consecutive_limit_ups"] = 0
+            return live_row
         qs = getattr(request.app.state, "quote_service", None)
         if not qs:
             return None

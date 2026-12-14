@@ -4,7 +4,7 @@
 插件被 loader 扫描注册后, 各 service 无需改动即可路由。
 
 实现数据集:
-  - realtime    A 股全市场快照(五市场股票池, 600 只/批)
+  - realtime    A 股全市场快照、美股按标的快照(600 只/批)
   - depth5      五档盘口(快照 Buyp/Buyv/Sellp/Sellv)
   - daily       A 股日K, 原始价(dividend=none), count 模式单标的拉取
   - adj_factor  除权因子: 事件接口 + 本地K线配价, 交易所公式推导, 涨跌停自检
@@ -14,7 +14,7 @@
 未声明 financial → provider_has_dataset 为 False, 回退 tickflow。
 
 单位与口径 (CONTRIBUTING §3, 不可凭字段名推断; 2026-10 实测):
-  - 快照 Volume 已是手, 直接透传; Amount 为万元 → ×10000 转元。
+  - 快照 Volume 为交易单位数(A 股手、美股股), 直接透传; Amount ×10000 转原币金额。
   - 快照无涨跌幅字段 → change_pct = (Now-LastClose)/LastClose, 小数制。
   - 日K Volume 为股 → floor(/100) 转手; Amount 为万元 → ×10000 转元。
   - 分钟K与日K同源同口径 (实测茅台全天 240 根 sum(Volume)=3511100 ≈ 日K
@@ -40,6 +40,7 @@ from zoneinfo import ZoneInfo
 
 import polars as pl
 
+from app.markets import market_now
 from app.plugins.tdxquant.auth_breaker import AuthCircuitBreaker
 from app.plugins.tdxquant.client import (
     SNAPSHOT_FIELDS,
@@ -165,52 +166,68 @@ def _compact_date(value) -> date | None:
         return None
 
 
-def _snapshot_ms(refresh_time, fallback_ms: int) -> int:
-    """RefreshTime 'HHMMSS'(服务端北京墙钟) + 今日北京日期 → epoch ms。
-
-    解析失败退回本地时间; A 股时段无跨日歧义。
-    """
+def _snapshot_ms(refresh_time, fallback_ms: int, *, us: bool = False) -> int | None:
+    """RefreshTime 是北京墙钟。美股只用接收时间确定最近的非未来纽约工作日。"""
     try:
-        text = str(refresh_time).strip().zfill(6)
+        text = str(refresh_time).strip()
+        if us and (not text.isdecimal() or len(text) > 6):
+            return None
+        text = text.zfill(6)
         hh, mm, ss = int(text[:2]), int(text[2:4]), int(text[4:6])
         if hh > 23 or mm > 59 or ss > 59:
             raise ValueError(text)
-        now_bj = datetime.now(_BEIJING)
-        stamp = datetime(now_bj.year, now_bj.month, now_bj.day, hh, mm, ss, tzinfo=_BEIJING)
+        now_bj = datetime.fromtimestamp(fallback_ms / 1000, _BEIJING) if us else datetime.now(_BEIJING)
+        stamp = now_bj.replace(hour=hh, minute=mm, second=ss, microsecond=0)
+        if us:
+            while stamp > now_bj or market_now("us", stamp).weekday() >= 5:
+                stamp -= timedelta(days=1)
         return int(stamp.timestamp() * 1000)
     except (TypeError, ValueError):
-        return fallback_ms
+        return None if us else fallback_ms
 
 
 def _map_snapshot_row(symbol: str, row: dict, fallback_ms: int) -> dict | None:
     """TDX 快照行 → 内部 realtime record。字段缺失按口径推导, 不伪造数据。"""
-    last = _to_float(row.get("Now"))
-    prev = _to_float(row.get("LastClose"))
+    us = symbol.endswith(".US")
+
+    def number(field: str) -> float | None:
+        value = _to_float(row.get(field))
+        if value is None or not math.isfinite(value):
+            return None
+        if us and (value < 0 or (value == 0 and field not in ("Volume", "Amount"))):
+            return None
+        return value
+
+    last = number("Now")
+    prev = number("LastClose")
     if last is None and prev is None:
+        return None
+    timestamp = _snapshot_ms(row.get("RefreshTime"), fallback_ms, us=us)
+    if us and (last is None or timestamp is None):
         return None
 
     change_amount = last - prev if (last is not None and prev is not None) else None
     # 与 quote_service 推导同口径: 小数制, 不乘 100
     change_pct = change_amount / prev if (change_amount is not None and prev) else None
 
-    volume = _to_float(row.get("Volume"))  # 快照已为手, 零换算
-    amount = _to_float(row.get("Amount"))  # 万元 → 元
+    volume = number("Volume")
+    amount = number("Amount")
 
     return {
         "symbol": symbol,
         "name": None,  # 快照无名称, 由下游维表关联
         "last_price": last,
         "prev_close": prev,
-        "open": _to_float(row.get("Open")),
-        "high": _to_float(row.get("Max")),
-        "low": _to_float(row.get("Min")),
+        "open": number("Open"),
+        "high": number("Max"),
+        "low": number("Min"),
         "volume": math.floor(volume) if volume is not None else None,
         "amount": amount * 10_000.0 if amount is not None else None,
         "change_pct": change_pct,
         "change_amount": change_amount,
         "amplitude": None,  # 快照未提供, 不启发式计算
         "turnover_rate": None,  # 需股本口径 (§3.4), 交给 enriched 管道
-        "timestamp": _snapshot_ms(row.get("RefreshTime"), fallback_ms),
+        "timestamp": timestamp,
         "session": None,
     }
 
@@ -394,10 +411,11 @@ def _minute_count_for_window(start_dt: datetime | None, end_dt: datetime) -> int
 
 
 class TdxQuantProvider:
-    """tdx 数据源。realtime = 五市场全 A 快照批拉; depth5 复用同一快照的五档数组。"""
+    """全 A 股票池和美股按标的快照，其他能力仅适配 A 股。"""
 
     name = "tdxquant"
     builtin = True
+    supported_markets = dict.fromkeys(_DATASETS, ("cn",)) | {"realtime": ("cn", "us")}
 
     # 鉴权熔断 (issue #515): Key 失效时 SDK 表现为逐只「返回空数据」, 无异常可分。
     # 连续 N 只全空 → 判定凭据级故障, 熔断期内整轮快速失败 (不再逐只调原生库,
@@ -545,7 +563,6 @@ class TdxQuantProvider:
         if self._auth_breaker.is_open():
             return None
         records = []
-        fallback_ms = int(time.time() * 1000)
         for i in range(0, len(symbols), _SNAPSHOT_BATCH):
             try:
                 rows = self._get_client().snapshot_batch(symbols[i:i + _SNAPSHOT_BATCH])
@@ -556,6 +573,7 @@ class TdxQuantProvider:
                 logger.warning("TdxQuant 订阅行情补拉失败: %s", exc)
                 return records or None
             self._auth_breaker.record_success()
+            fallback_ms = int(time.time() * 1000)
             for code, row in rows.items():
                 rec = _map_snapshot_row(code, row, fallback_ms)
                 if rec is not None:
@@ -1071,7 +1089,7 @@ class TdxQuantProvider:
             fallback_ms = int(time.time() * 1000)
             if dataset == "realtime":
                 head = [r for r in (_map_snapshot_row(c, row, fallback_ms) for c, row in rows.items()) if r]
-                return {"provider": self.name, "dataset": dataset, "rows": len(rows),
+                return {"provider": self.name, "dataset": dataset, "rows": len(head),
                         "columns": list(head[0].keys()) if head else list(SNAPSHOT_FIELDS),
                         "preview": head[:5]}
             depths = {c: d for c, d in ((c, self._depth_entry(row, fallback_ms)) for c, row in rows.items()) if d}

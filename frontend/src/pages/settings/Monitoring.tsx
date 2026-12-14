@@ -17,6 +17,7 @@ import {
 import { useUpdateQuoteInterval, useToggleRealtimeQuotes } from '@/lib/useSharedMutations'
 import { api, type EmailSmtpConfig } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
+import { useMarket } from '@/lib/market'
 import { useCardFlash, cardFlashCls } from '@/lib/useCardFlash'
 import { toast } from '@/components/Toast'
 import { DepthConfigContent } from '@/components/data/DepthConfigCard'
@@ -48,10 +49,11 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
   const qc = useQueryClient()
   const { data: prefs } = usePreferences()
   const { data: caps } = useCapabilities()
-  const { data: quoteStatus } = useQuoteStatus()
+  const { market, label } = useMarket()
+  const { data: quoteStatus } = useQuoteStatus({ market })
   const { data: intervalData } = useQuoteInterval()
   const updateInterval = useUpdateQuoteInterval()
-  const toggleQuote = useToggleRealtimeQuotes()
+  const toggleQuote = useToggleRealtimeQuotes(market)
   // 实时模式以 quote_status 为准 (数据源无关): full_market=全市场 / none=不可用
   const realtimeEnabled = prefs?.realtime_quotes_enabled ?? false
   // 分时图实时刷新间隔 (秒), 与后端 [3,60] clamp 对齐; 默认 6
@@ -375,9 +377,10 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
         {/* 行情状态 — 开关 + 间隔 */}
         <Card icon={Activity} title="行情轮询" anchor="quotes">
           <ToggleRow
-            label="实时行情"
+            label={market === 'cn' ? '实时行情' : `${label}实时行情`}
             desc={
               isPaused ? '数据同步运行中，已临时暂停'
+              : quoteStatus?.error ? quoteStatus.error
               : isRunning && isTrading ? '运行中'
               : isRunning ? '运行中 (非交易时段)'
               : '已关闭'
@@ -392,7 +395,7 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
               <div className="min-w-0">
                 <div className="text-sm text-foreground">轮询间隔</div>
                 <div className="text-[11px] text-muted">
-                  每轮拉取全市场行情的时间间隔
+                  各市场共用的行情轮询间隔
                 </div>
               </div>
               <span className="text-[11px] font-mono text-foreground shrink-0 tabular-nums">

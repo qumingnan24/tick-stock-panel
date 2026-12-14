@@ -346,7 +346,7 @@ export function Layout() {
   useStrategyLibrarySync()
   // ===== 共享 hooks (替代内联 useQuery) =====
   const { data: settingsState } = useSettings()
-  const { data: matrix, isError: sourceHealthError } = useCapabilityMatrix()
+  const { data: matrix, isError: sourceHealthError } = useCapabilityMatrix(market)
   const { data: versionData } = useVersion()
   // 更新检查 (单例 store): 启动静默查一次 GitHub Releases, 供左下角版本号徽标
   const { status: updateStatus, info: updateInfo } = useUpdateCheck()
@@ -602,7 +602,7 @@ export function Layout() {
   const showRealtimeDetails = showRealtimeControls && !showRealtimeSetup
   const showWatchlistLimitHint = market === 'cn' && isWatchlistMode && !dismissFreeHint && !realtimeProviderName
   const realtimeToggleDisabled = toggleQuote.isPending || isPaused
-  const realtimeActive = realtimeEnabled && isRunning && isTrading
+  const realtimeActive = realtimeEnabled && isRunning && isTrading && !quoteStatus?.error && !isPaused && !realtimeUnavailable
   const realtimeStatusLabel = toggleQuote.isPending
     ? '正在更新'
     : isPaused

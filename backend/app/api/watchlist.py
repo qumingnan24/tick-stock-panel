@@ -657,6 +657,8 @@ def watchlist_enriched(
             live = live.with_columns((pl.col("turnover_rate").cast(pl.Float64) * 100).alias("turnover_rate"))
             live = live.select(display_columns).rename({column: f"live_{column}" for column in display_columns if column != "symbol"})
             df = df.join(live, on="symbol", how="left")
+            if "prepared_daily" in df.columns:
+                df = df.with_columns((pl.col("prepared_daily") & pl.col("live_quote_ts").is_null()).alias("prepared_daily"))
             for column in display_columns:
                 if column == "symbol":
                     continue

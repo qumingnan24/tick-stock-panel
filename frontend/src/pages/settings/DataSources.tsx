@@ -38,7 +38,9 @@ import {
   type ProviderField,
 } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
-import { useCapabilities, usePreferences } from '@/lib/useSharedQueries'
+import { useMarket } from '@/lib/market'
+import { useCapabilities, useCapabilityMatrix } from '@/lib/useSharedQueries'
+import { useUpdateMarketDataProviders } from '@/lib/useSharedMutations'
 import { AnchorWrap } from '@/lib/useCardFlash'
 import { CAP_LABELS, TIER_RANK, tierRank, tierStyle, TierTag } from '@/lib/capability-labels'
 import { DEFAULT_ROUTING, buildProviderRouting } from '@/lib/provider-routing'
@@ -143,6 +145,7 @@ function patchMatrix(
       cap.current_display = displayOfName({ capabilities: caps }, value)
       cap.effective = value
       cap.effective_display = cap.current_display
+      cap.usable = cap.candidates.some(candidate => candidate.name === value)
     }
   }
   return { ...matrix, capabilities: caps }
@@ -244,9 +247,13 @@ function CapabilityCard({ cap, pendingKey, onSelect }: {
 }
 
 /** 能力路由区 (页面主视图): 每个能力一张卡, 点候选标签即刻切换 (乐观更新) */
-function CapabilityRoutingSection() {
+function CapabilityRoutingSection({ matrix, updateMarket, saving }: {
+  matrix: ReturnType<typeof useCapabilityMatrix>
+  updateMarket?: (providers: Record<string, string>) => void
+  saving: boolean
+}) {
   const qc = useQueryClient()
-  const matrix = useQuery({ queryKey: QK.capabilityMatrix, queryFn: api.capabilityMatrix })
+  const { label } = useMarket()
   const [pendingKey, setPendingKey] = useState<string | null>(null)
 
   const invalidateRouting = () => {
@@ -311,19 +318,25 @@ function CapabilityRoutingSection() {
 
   const list = matrix.data?.capabilities ?? []
   const anyCustom = list.some(c => c.current !== c.default)
+  const reset = () => {
+    if (!updateMarket) return resetMut.mutate()
+    updateMarket(Object.fromEntries(list.flatMap(route =>
+      route.field && route.current !== route.default ? [[route.field, route.default]] : [],
+    )))
+  }
 
   return (
     <section className="rounded-card border border-border bg-surface p-5">
       <div className="flex items-center justify-between mb-1 gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
           <Route className="h-4 w-4 text-secondary shrink-0" />
-          <h2 className="text-sm font-medium text-foreground">能力路由</h2>
+          <h2 className="text-sm font-medium text-foreground">{label}能力路由</h2>
           <span className="text-[10px] text-muted/60 shrink-0">{list.length} 个能力</span>
         </div>
         {anyCustom && (
           <button
-            onClick={() => resetMut.mutate()}
-            disabled={resetMut.isPending}
+            onClick={reset}
+            disabled={saving || resetMut.isPending || routeMut.isPending}
             className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-btn text-xs text-muted hover:text-foreground hover:bg-elevated transition-colors disabled:opacity-50 shrink-0"
           >
             <RefreshCw className={`h-3 w-3 ${resetMut.isPending ? 'animate-spin' : ''}`} />
@@ -332,8 +345,7 @@ function CapabilityRoutingSection() {
         )}
       </div>
       <p className="text-[11px] text-muted mb-4">
-        每个能力独立选择提供方 — 点标签即刻生效。选项只列出当前可提供该能力的源
-        (各源按自身可用性过滤, 详见下方数据源介绍); 未就绪的源置灰提示。
+        点击标签切换{label}对应的数据源，不影响其他市场。灰色标签表示当前不可用。
       </p>
 
       {matrix.isError ? (
@@ -361,8 +373,10 @@ function CapabilityRoutingSection() {
             <CapabilityCard
               key={cap.id}
               cap={cap}
-              pendingKey={pendingKey}
-              onSelect={(field, provider) => routeMut.mutate({ field, provider })}
+              pendingKey={saving || resetMut.isPending ? 'saving' : pendingKey}
+              onSelect={(field, provider) => updateMarket
+                ? updateMarket({ [field]: provider })
+                : routeMut.mutate({ field, provider })}
             />
           ))}
         </div>
@@ -581,9 +595,17 @@ function CapabilityChips({ caps, servingSet, isTickFlow, paid = false }: {
 
 export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } = {}) {
   const qc = useQueryClient()
-  const prefs = usePreferences()
+  const { market, label } = useMarket()
   const sources = useQuery({ queryKey: QK.dataSources, queryFn: api.dataSources })
-  const matrix = useQuery({ queryKey: QK.capabilityMatrix, queryFn: api.capabilityMatrix })
+  const matrix = useCapabilityMatrix(market)
+  const marketMutation = useUpdateMarketDataProviders()
+  const updateMarket = market === 'cn' ? undefined : (providers: Record<string, string>) => {
+    if (!Object.keys(providers).length) return toast(`该数据源没有可用于${label}的能力`, 'error')
+    marketMutation.mutate({ market, providers }, {
+      onSuccess: () => toast(`${label}数据源已更新`, 'success'),
+      onError: error => toast(`切换失败: ${error.message}`, 'error'),
+    })
+  }
   const [selected, setSelected] = useState<string>('tickflow') // 当前在下方配置的源 name
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null)
 
@@ -591,7 +613,8 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
   const pluginList: PluginDataSourceItem[] = sources.data?.plugins ?? []
   const customList: DataSourceItem[] = sources.data?.custom ?? []
   const errors = sources.data?.errors ?? []
-  const activeName = prefs.data?.daily_data_provider || 'tickflow'
+  const matrixCaps = matrix.data?.capabilities ?? []
+  const activeName = matrixCaps.find(route => route.id === 'daily')?.effective ?? ''
 
   const pluginItems: DataSourceItem[] = pluginList.map(p => ({
     name: p.name, display_name: p.display_name, datasets: p.datasets,
@@ -605,24 +628,11 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
 
   const selectedCustom = customList.find(s => s.name === selected)
 
-  // ===== 各能力当前的有效提供方 (除权 same_as_daily = 跟随日K) =====
-  // 用于能力芯片"服务中"态与详情卡标识: 路由切换在上方能力路由区, 这里只读展示
-  const dailyPref = prefs.data?.daily_data_provider || 'tickflow'
-  const adjPref = prefs.data?.adj_factor_provider || 'same_as_daily'
-  const effProvider: Record<string, string> = {
-    daily: dailyPref,
-    adj_factor: adjPref === 'same_as_daily' ? dailyPref : adjPref,
-    minute: prefs.data?.minute_data_provider || 'tickflow',
-    full_minute: prefs.data?.full_minute_data_provider || 'tickflow',
-    realtime: prefs.data?.realtime_data_provider || 'tickflow',
-    depth5: prefs.data?.depth5_data_provider || 'tickflow',
-    financial: prefs.data?.financial_data_provider || 'tickflow',
-  }
-  const servingDatasets = (name: string) =>
-    Object.entries(effProvider).filter(([, v]) => v === name).map(([k]) => k)
-  const servingSetOf = (name: string) => new Set(servingDatasets(name))
-
-  const matrixCaps = matrix.data?.capabilities ?? []
+  const servingSetOf = (name: string) => new Set(matrixCaps
+    .filter(route => route.usable && route.effective === name).map(route => route.id))
+  const supportedRoutes = (name: string) => matrixCaps.filter(route =>
+    route.candidates.some(candidate => candidate.name === name),
+  )
 
   // 数据源集合/插件可用性/档位变化都会改变能力候选集 → 统一连带失效
   const invalidateSources = () => {
@@ -673,6 +683,11 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
     onError: (e: Error) => toast(`切换失败: ${e.message}`, 'error'),
   })
 
+  const applyProvider = (name: string) => {
+    if (!updateMarket) return switchProvider.mutate(name)
+    updateMarket(Object.fromEntries(supportedRoutes(name).flatMap(route => route.field ? [[route.field, name]] : [])))
+  }
+
   const editExisting = useMutation({
     mutationFn: (name: string) => api.dataSource(name),
     onSuccess: (_data, name) => setSelected(name),
@@ -710,7 +725,7 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
   return (
     <div className="space-y-5 max-w-5xl">
       {/* ===== 上区: 能力路由 (能力为主视图, 点标签切换提供方) ===== */}
-      <CapabilityRoutingSection />
+      <CapabilityRoutingSection key={market} matrix={matrix} updateMarket={updateMarket} saving={marketMutation.isPending} />
 
       {/* ===== 下区: 数据源 (源为主视图, 配置/接入) ===== */}
       <AnchorWrap highlight={highlight} anchor="data-sources">
@@ -758,12 +773,6 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
           {allItems.map(item => {
             const servingSet = servingSetOf(item.name)
             const isTf = item.name === 'tickflow'
-            if (isTf) {
-              // 名义路由到 tickflow 但当前档位提供不了的能力 → 按锁定态展示, 不算服务中
-              for (const c of matrixCaps) {
-                if (!c.tf_available) servingSet.delete(c.id)
-              }
-            }
             const servingCount = servingSet.size
             const isSelected = selected === item.name
             const plugin = pluginMap.get(item.name)
@@ -772,9 +781,8 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
             const uninstalling = uninstallMut.isPending && uninstallMut.variables === item.name
             const declared = new Set(item.datasets)
             // TickFlow 展示注册表全量能力 (含档位锁定态); 其余源按声明过滤
-            const chipCaps = isTf
-              ? matrixCaps
-              : matrixCaps.filter(c => declared.has(c.id))
+            const chipCaps = isTf ? matrixCaps : market === 'cn'
+              ? matrixCaps.filter(c => declared.has(c.id)) : supportedRoutes(item.name)
             return (
               <div
                 key={item.name}
@@ -815,7 +823,9 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
 
                 {/* 能力芯片: 服务中 / 已适配 / 档位锁定 / 积分计费角标 */}
                 <div className="mt-2">
-                  <CapabilityChips caps={chipCaps} servingSet={servingSet} isTickFlow={isTf} paid={plugin?.billing === 'points'} />
+                  {market !== 'cn' && !chipCaps.length
+                    ? <span className="text-[10px] text-muted">{pluginUnavailable ? '未就绪' : `暂不支持${label}`}</span>
+                    : <CapabilityChips caps={chipCaps} servingSet={servingSet} isTickFlow={isTf} paid={plugin?.billing === 'points'} />}
                 </div>
 
                 {/* 底部: 状态提示 + 操作 */}
@@ -851,8 +861,8 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
                     ) : (
                       <>
                         <button
-                          onClick={(e) => { e.stopPropagation(); switchProvider.mutate(item.name) }}
-                          disabled={switchProvider.isPending}
+                          onClick={(event) => { event.stopPropagation(); applyProvider(item.name) }}
+                          disabled={switchProvider.isPending || marketMutation.isPending || (market !== 'cn' && !supportedRoutes(item.name).length)}
                           className="rounded px-1.5 py-0.5 text-[10px] font-medium bg-accent/10 text-accent hover:bg-accent/20 transition-colors disabled:opacity-50"
                         >
                           套用
@@ -925,7 +935,7 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
           transition={{ duration: 0.15 }}
         >
           {selected === 'tickflow' ? (
-            <TickFlowDetail active={servingDatasets('tickflow').length > 0} matrix={matrix.data} />
+            <TickFlowDetail active={servingSetOf('tickflow').size > 0} matrix={matrix.data} />
           ) : selected === '__new__' || customNames.has(selected) ? (
             selected === '__new__' ? (
               <DataSourceEditor
@@ -938,7 +948,7 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
                   setSelected('tickflow')
                 }}
                 activeName={activeName}
-                onActivate={(name) => switchProvider.mutate(name)}
+                onActivate={applyProvider}
               />
             ) : (
               <DataSourceEditor
@@ -952,14 +962,14 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
                   qc.removeQueries({ queryKey: ['data-source-detail', selected] })
                 }}
                 activeName={activeName}
-                onActivate={(name) => switchProvider.mutate(name)}
+                onActivate={applyProvider}
                 onDelete={selectedCustom ? () => setConfirmDelete(selected) : undefined}
               />
             )
           ) : pluginList.find(x => x.name === selected) ? (
             <PluginDetail
               plugin={pluginList.find(x => x.name === selected)!}
-              isActive={servingDatasets(selected).length > 0}
+              isActive={servingSetOf(selected).size > 0}
               matrixCaps={matrixCaps}
               servingSet={servingSetOf(selected)}
               refresh={invalidateSources}
@@ -1010,7 +1020,9 @@ function PluginDetail({ plugin, isActive, matrixCaps, servingSet, refresh }: {
   matrixCaps: CapabilityRoute[]
   servingSet: Set<string>
 }) {
-  const declared = new Set(plugin.datasets)
+  const { market } = useMarket()
+  const declared = new Set(market === 'cn' ? plugin.datasets : matrixCaps
+    .filter(route => route.candidates.some(candidate => candidate.name === plugin.name)).map(route => route.id))
   return (
     <section className="rounded-card border border-border bg-surface p-6">
       {/* 介绍 */}

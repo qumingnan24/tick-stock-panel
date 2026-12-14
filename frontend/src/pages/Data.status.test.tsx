@@ -9,9 +9,11 @@ import { MemoryRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Data } from './Data'
-import { api, type DataStatus } from '@/lib/api'
+import { api, type CapabilityMatrix, type CapabilityRoute, type DataStatus } from '@/lib/api'
 import { MarketProvider, type Market } from '@/lib/market'
 import { storage } from '@/lib/storage'
+import { QK } from '@/lib/queryKeys'
+import { SettingsDataSourcesPanel } from './settings/DataSources'
 
 vi.mock('@/lib/api', () => ({ api: {
   dataStatus: vi.fn(),
@@ -25,12 +27,16 @@ vi.mock('@/lib/api', () => ({ api: {
   capabilities: vi.fn(async () => ({ capabilities: {} })),
   capabilityMatrix: vi.fn(async () => ({ capabilities: [] })),
   marketCapabilityMatrix: vi.fn(),
+  updateMarketDataProviders: vi.fn(),
+  updateDataProviders: vi.fn(),
   pipelineRunMarket: vi.fn(async () => ({ job_id: 'us-test', reused: false })),
   quoteStatus: vi.fn(async () => ({})),
   quoteInterval: vi.fn(async () => ({ interval: 5 })),
 } }))
 vi.mock('@/components/StockPreviewDialog', () => ({ StockPreviewDialog: () => null }))
 vi.mock('@/components/EndpointTestDialog', () => ({ EndpointTestDialog: () => null }))
+vi.mock('@/extensions/ExtensionSlot', () => ({ ExtensionSlot: () => null }))
+vi.mock('@/components/Toast', () => ({ toast: vi.fn() }))
 
 let host: HTMLDivElement
 let root: Root
@@ -174,4 +180,102 @@ it('美股同步来源标签使用市场路由，而不是A股fuyao偏好', asyn
   const source = host.querySelector<HTMLAnchorElement>('a[title="切换数据源"]')!
   expect(source.textContent).toContain('TickFlow')
   expect(source.textContent).not.toContain('fuyao')
+})
+
+function usSources(selected: string): CapabilityMatrix {
+  const tickflow = { name: 'tickflow', display: 'TickFlow', kind: 'builtin', available: true, status: 'ok' } as const
+  const tdx = { name: 'tdxquant', display: 'TdxQuant', kind: 'plugin', available: true, status: 'ok' } as const
+  const current = selected === tdx.name ? tdx : tickflow
+  const daily: CapabilityRoute = {
+    id: 'daily', label: '日K', desc: '', field: 'daily_data_provider', default: 'tickflow',
+    current: 'tickflow', current_display: 'TickFlow', effective: 'tickflow', effective_display: 'TickFlow',
+    usable: true, tf_available: true, tf_tier: 'none', candidates: [tickflow],
+    pending: [{ ...tdx, available: false, note: '不支持所选市场' }],
+  }
+  return { market: 'us', capabilities: [
+    daily,
+    { ...daily, field: null, id: 'minute', label: '分钟K', candidates: [tdx], pending: [] },
+    { ...daily, id: 'realtime', label: '实时行情', field: 'realtime_data_provider', tf_tier: 'free',
+      current: current.name, current_display: current.display, effective: current.name, effective_display: current.display,
+      candidates: [tickflow, tdx], pending: [] },
+  ] }
+}
+
+it('在美股设置中切换、恢复和套用通达信时仅写美股支持的能力', async () => {
+  storage.globalMarket.set('us')
+  const domestic = { realtime_data_provider: 'fuyao', daily_data_provider: 'fuyao' }
+  client.setQueryData(QK.preferences, domestic)
+  vi.mocked(api.dataSources).mockResolvedValueOnce({ builtin: [], custom: [], errors: [], config_dir: '', plugins: [{
+    name: 'tdxquant', display_name: 'TdxQuant', datasets: ['realtime', 'daily', 'minute'], runtime: 'python',
+    available: true, status: 'ok', description: '', install_hint: '', billing: 'points',
+  }] })
+  let selected = 'tickflow'
+  vi.mocked(api.marketCapabilityMatrix).mockImplementation(async () => usSources(selected))
+  vi.mocked(api.updateMarketDataProviders).mockImplementation(async (_market, changes) => {
+    selected = changes.realtime_data_provider
+    return usSources(selected)
+  })
+  await act(async () => root.render(
+    <MemoryRouter><QueryClientProvider client={client}><MarketProvider><SettingsDataSourcesPanel /></MarketProvider></QueryClientProvider></MemoryRouter>,
+  ))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  expect(api.marketCapabilityMatrix).toHaveBeenCalledWith('us')
+  expect(api.capabilityMatrix).not.toHaveBeenCalled()
+  const choose = host.querySelector<HTMLButtonElement>('button[title="「实时行情」由 TdxQuant 提供"]')
+  expect(choose).not.toBeNull()
+  expect(host.querySelector('button[title="「日K」由 TdxQuant 提供"]')).toBeNull()
+  expect(host.querySelector('button[title="「分钟K」由 TdxQuant 提供"]')).toBeNull()
+  await act(async () => choose!.click())
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  expect(api.updateMarketDataProviders).toHaveBeenLastCalledWith('us', { realtime_data_provider: 'tdxquant' })
+  expect(host.textContent).toContain('服务中 1 项能力')
+  const button = (label: string) => [...host.querySelectorAll('button')].find(item => item.textContent?.trim() === label)!
+  await act(async () => button('恢复默认').click())
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  expect(api.updateMarketDataProviders).toHaveBeenLastCalledWith('us', expect.objectContaining({ realtime_data_provider: 'tickflow' }))
+  await act(async () => button('套用').click())
+  expect(api.updateMarketDataProviders).toHaveBeenLastCalledWith('us', { realtime_data_provider: 'tdxquant' })
+  expect(api.updateDataProviders).not.toHaveBeenCalled()
+  expect(client.getQueryData(QK.preferences)).toEqual(domestic)
+})
+
+it('美股数据页显示实时来源及实际报价延迟，并且日K来源独立', async () => {
+  vi.mocked(api.dataStatus).mockResolvedValue(busyStatus)
+  vi.mocked(api.marketCapabilityMatrix).mockResolvedValue(usSources('tdxquant'))
+  vi.mocked(api.quoteStatus).mockResolvedValueOnce({
+    market: 'us', provider: 'tdxquant', running: true, enabled: true, is_trading_hours: true,
+    last_fetch_ms: Date.parse('2026-12-15T00:06:05+08:00'), latest_quote_ms: Date.parse('2026-12-14T23:51:01+08:00'),
+    interval_s: 60, symbol_count: 2, index_symbol_count: 0, quote_age_ms: 0,
+  })
+  await renderPage('us')
+  expect(host.querySelector<HTMLSelectElement>('select[aria-label="美股实时行情数据源"]')?.value).toBe('tdxquant')
+  expect(host.querySelector<HTMLSelectElement>('select[aria-label="美股日K数据源"]')?.value).toBe('tickflow')
+  expect(host.textContent).toContain('行情来源TdxQuant')
+  expect(host.textContent).toContain('延迟约 15 分钟')
+})
+
+it('数据页切换失败时不覆盖原来源，成功后刷新美股状态且不改 A 股缓存', async () => {
+  vi.mocked(api.dataStatus).mockResolvedValue(busyStatus)
+  vi.mocked(api.marketCapabilityMatrix).mockResolvedValue(usSources('tickflow'))
+  vi.mocked(api.updateMarketDataProviders).mockRejectedValueOnce(new Error('来源不可用')).mockResolvedValueOnce(usSources('tdxquant'))
+  await renderPage('us')
+  const domestic = client.getQueryData(QK.capabilityMatrix)
+  const select = host.querySelector<HTMLSelectElement>('select[aria-label="美股实时行情数据源"]')!
+  async function chooseTdx() {
+    await act(async () => {
+      select.value = 'tdxquant'
+      select.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  }
+  await chooseTdx()
+  expect(select.value).toBe('tickflow')
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('来源不可用')
+  vi.mocked(api.quoteStatus).mockClear()
+  await chooseTdx()
+  expect(api.updateMarketDataProviders).toHaveBeenLastCalledWith('us', { realtime_data_provider: 'tdxquant' })
+  expect(select.value).toBe('tdxquant')
+  expect(api.quoteStatus).toHaveBeenCalledWith('us')
+  expect(client.getQueryData(QK.capabilityMatrix)).toBe(domestic)
+  expect(api.updateDataProviders).not.toHaveBeenCalled()
 })

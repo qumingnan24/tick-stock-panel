@@ -722,3 +722,30 @@ def test_duplicate_prepared_rows_cannot_expand_watchlist(monkeypatch):
     row, = wl_api.watchlist_enriched(_make_request(repo), ext_columns=None)["rows"]
     assert row["symbol"] == symbol and row["close"] == 6.53
     assert row["prepared_daily"] is True
+
+
+def test_us_snapshot_replaces_prepared_daily_flag_and_retains_actual_delay(monkeypatch):
+    from datetime import datetime, timedelta
+
+    from app.market_time import CN_TZ
+
+    now = datetime(2026, 12, 15, 0, 5, tzinfo=CN_TZ)
+    stamp = int((now - timedelta(minutes=15)).timestamp() * 1000)
+    monkeypatch.setattr("app.services.quote_freshness.cn_now", lambda: now)
+    monkeypatch.setattr(wl_api.watchlist, "list_symbols", lambda: [{"symbol": "AAPL.US"}, {"symbol": "NVDA.US"}])
+    repo = _FakeRepo(pl.DataFrame(), None)
+    repo.get_enriched_latest_market = lambda *args: (pl.DataFrame(), None)
+    repo.get_prepared_daily = lambda *args: pl.DataFrame({
+        "symbol": ["AAPL.US", "NVDA.US"], "date": [date(2026, 12, 11)] * 2, "close": [338.65, 127.53],
+    })
+    live = pl.DataFrame({
+        "symbol": ["AAPL.US"], "date": [date(2026, 12, 14)], "close": [339.28], "quote_ts": [stamp],
+    })
+    request = _make_request(repo)
+    request.app.state.quote_service = SimpleNamespace(_enabled=True, get_market_stock_quotes=lambda *args: live)
+    rows = {row["symbol"]: row for row in wl_api.watchlist_enriched(request, ext_columns=None)["rows"]}
+    assert rows["NVDA.US"]["prepared_daily"] is True
+    assert rows["AAPL.US"]["close"] == 339.28
+    assert not rows["AAPL.US"]["prepared_daily"]
+    assert rows["AAPL.US"]["quote_freshness"]["state"] == "delayed"
+    assert rows["AAPL.US"]["quote_freshness"]["quote_ts"] == stamp

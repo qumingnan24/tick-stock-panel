@@ -24,6 +24,134 @@ def test_market_routes_do_not_change_cn_preferences(monkeypatch):
     assert preferences.get_daily_data_provider() == "fuyao"
 
 
+def test_us_realtime_selection_is_independent_and_only_enables_tdx_snapshots(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.api import settings as settings_api
+    from app.config import settings
+    from app.data_providers import custom
+    from app.plugins.tdxquant.provider import TdxQuantProvider
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    monkeypatch.setattr("app.tickflow.policy.base_tier_name", lambda: "none")
+    provider = TdxQuantProvider()
+    plugin = {"name": provider.name, "available": True, "datasets": list(provider.config.datasets)}
+    monkeypatch.setattr(custom, "list_plugins", lambda: [plugin])
+    monkeypatch.setattr(custom, "list_sources", lambda: [])
+    monkeypatch.setattr(custom, "get_provider", lambda name: provider)
+    monkeypatch.setattr(custom, "names", lambda: {provider.name} if plugin["available"] else set())
+    preferences.save({"realtime_data_provider": "tdxquant", "daily_data_provider": "fuyao"})
+    app = FastAPI()
+    app.include_router(settings_api.router)
+    app.dependency_overrides[settings_api.require_management] = lambda: None
+    client = TestClient(app)
+    endpoint = "/api/settings/preferences/market-data-providers"
+
+    def realtime():
+        matrix = client.get("/api/settings/capability-matrix?market=us").json()
+        return next(route for route in matrix["capabilities"] if route["id"] == "realtime")
+
+    initial = realtime()
+    assert initial["current"] == "tickflow"
+    assert [source["name"] for source in initial["candidates"]] == ["tdxquant"]
+    for market, field in [("hk", "realtime_data_provider"), ("us", "daily_data_provider"),
+                          ("us", "minute_data_provider"), ("us", "adj_factor_provider"),
+                          ("us", "financial_data_provider"), ("us", "depth5_data_provider")]:
+        response = client.put(endpoint, json={"market": market, "providers": {field: "tdxquant"}})
+        assert response.status_code == 400
+    unsupported = client.put(endpoint, json={"market": "us", "providers": {
+        "realtime_data_provider": "tdxquant", "minute_data_provider": "tickflow",
+    }})
+    assert unsupported.status_code == 400
+    assert preferences.get_market_data_provider("realtime", "us") == "tickflow"
+    selection = {"market": "us", "providers": {"realtime_data_provider": "tdxquant"}}
+    response = client.put(endpoint, json=selection)
+    assert response.status_code == 200
+    assert response.json()["market"] == "us"
+    assert realtime()["usable"] is True
+    assert preferences.get_market_data_provider("realtime", "us") == "tdxquant"
+    assert preferences.get_market_data_provider("realtime", "hk") == "tickflow"
+    assert preferences.get_market_data_provider("daily", "us") == "tickflow"
+    plugin.update(available=False, status="缺少 API Key")
+    unavailable = realtime()
+    assert unavailable["effective"] == "tdxquant"
+    assert not unavailable["usable"]
+    assert unavailable["pending"][0]["note"] == "缺少 API Key"
+    assert client.put(endpoint, json=selection).status_code == 400
+    selection["providers"]["realtime_data_provider"] = "tickflow"
+    assert client.put(endpoint, json=selection).status_code == 200
+    assert preferences.get_market_data_provider("realtime", "us") == "tickflow"
+    assert preferences.load()["realtime_data_provider"] == "tdxquant"
+    assert preferences.load()["daily_data_provider"] == "fuyao"
+
+
+def test_us_realtime_switch_discards_prior_status_and_fetches_only_us_symbols(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from app.config import settings
+    from app.data_providers import custom
+    from app.data_providers.tickflow_provider import TickFlowProvider
+    from app.plugins.tdxquant.provider import TdxQuantProvider
+    from app.services import watchlist
+    from app.services.quote_service import QuoteService
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    monkeypatch.setattr("app.tickflow.policy.base_tier_name", lambda: "free")
+    monkeypatch.setattr("app.services.index_sync_market.fetch_market_index_quotes", lambda market: [])
+    monkeypatch.setattr(watchlist, "list_symbols", lambda: [{"symbol": "AAPL.US"}, {"symbol": "00700.HK"}])
+    provider = TdxQuantProvider()
+    provider._client = Mock()
+    provider._client.snapshot_batch.return_value = {
+        "AAPL.US": {"Now": "110", "LastClose": "100", "RefreshTime": "225101"},
+    }
+    monkeypatch.setattr(custom, "get_provider", lambda name: provider)
+    monkeypatch.setattr(custom, "provider_has_dataset", lambda name, dataset: name == "tdxquant" and dataset == "realtime")
+    tickflow = Mock(return_value=[])
+    monkeypatch.setattr(TickFlowProvider, "get_realtime_symbols", tickflow)
+    service = QuoteService()
+    service.set_repo(SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path)))
+    service.subscribe_quotes("cn", ["600000.SH"])
+    assert service.refresh("us")["error"]
+    preferences.save({"market_data_providers": {"us": {"realtime_data_provider": "tdxquant"}}})
+    assert service.status("us")["error"] is None
+    status = service.refresh("us")
+    assert status["provider"] == "tdxquant" and status["realtime_allowed"]
+    assert status["symbol_count"] == 1 and status["error"] is None
+    provider._client.snapshot_batch.assert_called_once_with(["AAPL.US"])
+    provider._client.stock_universe.assert_not_called()
+    tickflow.assert_called_once()
+    frame = service.get_market_stock_quotes("us")
+    assert frame["close"][0] == 110
+    assert frame["change_pct"][0] == pytest.approx(.1)
+    assert status["last_fetch_ms"] is not None
+    assert status["latest_quote_ms"] == frame["quote_ts"][0]
+    service._market_quote_completed.clear()
+    provider._client.snapshot_batch.return_value = {"AAPL.US": {"Now": "111", "RefreshTime": None}}
+    failed = service.refresh("us")
+    assert failed["error"] and failed["provider"] == "tdxquant"
+    assert failed["last_fetch_ms"] == status["last_fetch_ms"]
+    assert service.get_market_stock_quotes("us")["close"][0] == 110
+    tickflow.assert_called_once()
+
+    def switch_during_fetch(symbols):
+        assert symbols == ["AAPL.US", "NVDA.US"]
+        preferences.save({"market_data_providers": {"us": {"realtime_data_provider": "tickflow"}}})
+        return {"AAPL.US": {"Now": "112", "RefreshTime": "225102"}}
+
+    evaluate = Mock()
+    monkeypatch.setattr(service, "_evaluate_foreign_monitors", evaluate)
+    provider._client.snapshot_batch.side_effect = switch_during_fetch
+    service.subscribe_quotes("detail", ["NVDA.US"])
+    switched = service.refresh("us")
+    evaluate.assert_not_called()
+    assert switched["provider"] == "tickflow" and switched["symbol_count"] == 0
+    assert switched["error"] is None
+    assert switched["last_fetch_ms"] is None and switched["latest_quote_ms"] is None
+    assert service.get_market_stock_quotes("us").is_empty()
+
+
 @pytest.mark.parametrize("stamp,trading", [
     ("2026-07-06T13:30:00+00:00", True),
     ("2026-01-05T13:30:00+00:00", False),

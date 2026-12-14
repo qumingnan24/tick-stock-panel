@@ -51,6 +51,17 @@ def test_registry_covers_all_routing_fields():
         assert "follow" not in cap
 
 
+def test_foreign_routing_only_exposes_fields_consumed_by_market_services(monkeypatch):
+    _fake_sources(monkeypatch, [])
+    for market in ("us", "hk"):
+        caps = _by_id(build_capability_matrix(dict(DEFAULT_CURRENT), "expert", market))
+        assert {name for name, route in caps.items() if route["field"]} == {"daily", "realtime"}
+        assert "按标的" in caps["realtime"]["desc"]
+        custom_daily = dict(DEFAULT_CURRENT, daily_data_provider="other")
+        caps = _by_id(build_capability_matrix(custom_daily, "expert", market))
+        assert caps["adj_factor"]["field"] == "adj_factor_provider"
+
+
 def test_matrix_without_third_party_sources(monkeypatch):
     """无插件无自定义源: 每个能力只剩 TickFlow 候选, 默认路由全部生效。"""
     _fake_sources(monkeypatch, [])

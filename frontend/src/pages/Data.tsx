@@ -266,6 +266,10 @@ export function Data() {
 
   const realtimeEnabled = prefs.data?.realtime_quotes_enabled ?? false
   const quoteStatus = useQuoteStatus({ market })
+  const realtimeRoute = routeCap(marketMatrix.data, 'realtime')
+  const quoteProvider = quoteStatus.data?.provider
+  const realtimeSource = quoteProvider && quoteProvider !== realtimeRoute?.effective
+    ? quoteProvider : realtimeRoute?.effective_display
   const toggleQuote = useToggleRealtimeQuotes(market)
 
   // 路由感知能力门控: 矩阵判定生效源可用性, 未加载回退套餐视角
@@ -694,7 +698,7 @@ export function Data() {
                 title="切换数据源"
               >
                 <Database className="h-3.5 w-3.5" />
-                <span className="text-foreground/80 max-w-[120px] truncate">{activeDataSourceName}</span>
+                <span className="text-foreground/80 max-w-[120px] truncate">{market !== 'cn' && '日K · '}{activeDataSourceName}</span>
               </Link>
               <button
                 onClick={() => setShowClearConfirm(true)}
@@ -744,6 +748,9 @@ export function Data() {
         {/* 实时行情 + 存储 + 调度 */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           <QuoteConfigCard
+            source={realtimeSource}
+            error={quoteStatus.data?.error}
+            latestQuoteMs={quoteStatus.data?.latest_quote_ms}
             enabled={realtimeEnabled}
             running={quoteStatus.data?.running ?? false}
             isTrading={quoteStatus.data?.is_trading_hours ?? false}

@@ -422,8 +422,10 @@ Fuyao 股票批量历史日K固定请求 `interval=1d&adjust=none`，并核对�
 港美股接入见 [多市场说明](multi-market.md)。Python Provider 可选择声明
 `supported_markets = ("cn", "hk", "us")`，或按数据集声明
 `supported_markets = {"daily": ("cn", "us"), "realtime": ("us",)}`。
-未声明时保留旧插件行为，实际返回数据仍须覆盖请求的市场；内置 fuyao、tdxquant
-按当前适配固定为 A 股。市场级路由沿用能力矩阵，不改变原 Provider 方法签名。
+未声明时保留旧插件行为，实际返回数据仍须覆盖请求的市场。按数据集声明时，仅列出的数据集支持相应境外市场。内置 fuyao 仅覆盖 A 股；TdxQuant 的 `realtime` 覆盖 A 股和美股，其他能力仅覆盖 A 股。市场级路由沿用能力矩阵，不改变原 Provider 方法签名。
+
+TdxQuant 的美股订阅使用 `get_realtime_symbols` 将 `.US` 代码直接传给批量快照，不枚举全 A 股票池。`Volume` 保留股数（美股交易单位 1 股），`Amount` 乘 10000 转为美元。`RefreshTime` 只有北京时间 `HHMMSS`，按接收时刻往前匹配最近的纽约工作日，跨北京午夜和周末时回溯日期；不包含完整的交易所假期日历。无有效现价或时间则跳过该行。市场行情状态中 `latest_quote_ms` 是最新报价时间，`last_fetch_ms` 是本地成功获取时间，两者不可混用。
+
 港美股实时可实现现有 `get_realtime_symbols(symbols, asset_type="stock")`，
 返回与 `realtime` 相同的标准记录，`timestamp` 为供应商快照的 epoch 毫秒、
 `last_price` 为原币价格、`change_pct` 为小数比例。不得用请求完成时间冒充报价时间。

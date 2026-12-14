@@ -990,21 +990,24 @@ class MarketDataProvidersIn(BaseModel):
 
 @router.put("/preferences/market-data-providers", dependencies=_MANAGE)
 def update_market_data_providers(req: MarketDataProvidersIn) -> dict:
-    from app.data_providers.capabilities import CAPABILITY_REGISTRY, require_provider_market
+    from app.data_providers.capabilities import foreign_route_fields, require_provider_market
     from app.services import preferences
 
-    fields = {cap["field"]: cap["id"] for cap in CAPABILITY_REGISTRY}
-    allowed = preferences._allowed_data_providers()
-    for field, provider in req.providers.items():
-        if field not in fields or provider not in allowed:
-            raise HTTPException(400, "无效的数据源或能力字段")
-        try:
-            require_provider_market(provider, fields[field], req.market)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
     with preferences.mutation():
         values = preferences.load().get("market_data_providers", {})
-        values[req.market] = {**values.get(req.market, {}), **req.providers}
+        current = values.get(req.market, {})
+        updated = {**current, **req.providers}
+        fields = foreign_route_fields(current.get("daily_data_provider", "tickflow"))
+        fields.update(foreign_route_fields(updated.get("daily_data_provider", "tickflow")))
+        allowed = preferences._allowed_data_providers()
+        for field, provider in req.providers.items():
+            if field not in fields or provider not in allowed:
+                raise HTTPException(400, "当前市场不支持该数据源或能力")
+            try:
+                require_provider_market(provider, fields[field], req.market)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+        values[req.market] = updated
         preferences.save({"market_data_providers": values})
     return get_capability_matrix(req.market)
 
