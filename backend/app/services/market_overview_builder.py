@@ -451,6 +451,10 @@ def build_market_overview(
         rows = [r for r in rows
                 if (_finite(r.get("volume")) or 0) > 0
                 or (_finite(r.get("change_pct")) or 0) != 0]
+    # enriched 目录可能混入港美股标的历史残留：总览统计与榜单一律以 A 股为口径
+    from app.markets import MARKET_CN, market_of
+
+    rows = [r for r in rows if market_of(str(r.get("symbol") or "")) == MARKET_CN]
 
     total = len(rows)
     up = sum(1 for r in rows if (_finite(r.get("change_pct")) or 0) > 0)
@@ -639,7 +643,7 @@ def build_market_overview(
 def build_market_overview_market(repo, market: str, as_of: date | None = None) -> dict:
     from statistics import median
 
-    from app.markets import get_market
+    from app.markets import get_market, market_of
     from app.services.regime_builder import _score
     from app.services.screener import ScreenerService
 
@@ -649,6 +653,7 @@ def build_market_overview_market(repo, market: str, as_of: date | None = None) -
     as_of = as_of or latest_date
     frame = service._load_enriched_for_date(as_of) if as_of else pl.DataFrame()
     rows = frame.to_dicts() if not frame.is_empty() else []
+    rows = [row for row in rows if market_of(str(row.get("symbol") or "")) == market]
     total = len(rows)
     reader = getattr(repo, "get_instruments_asset", None)
     instruments = reader("stock", market) if callable(reader) else pl.DataFrame()

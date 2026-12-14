@@ -163,6 +163,10 @@ def _resolve_universe(capset: CapabilitySet, repo=None) -> list[str]:
         logger.warning("instruments 维表缺失, 标的池仅剩自选 %d 只", len(base))
     if repo is not None:
         base -= set(repo.get_index_symbol_set())
+    # A 股日K池仅保留 A 股标的：港美股标的由 market_sync 独立同步，不能混入共享目录
+    from app.markets import MARKET_CN, market_of
+
+    base = {s for s in base if market_of(s) == MARKET_CN}
     return sorted(base)
 
 

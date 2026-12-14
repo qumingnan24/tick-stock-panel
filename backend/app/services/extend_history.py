@@ -60,6 +60,9 @@ def _resolve_universe(capset: CapabilitySet, repo=None) -> list[str]:
             logger.warning("instruments 维表读取失败, 标的池仅剩自选: %s", e)
     if repo is not None:
         base -= set(repo.get_index_symbol_set())
+    from app.markets import MARKET_CN, market_of
+
+    base = {s for s in base if market_of(s) == MARKET_CN}
     return sorted(base)
 
 
