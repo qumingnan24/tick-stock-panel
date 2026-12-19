@@ -1,8 +1,47 @@
 import { describe, expect, it } from 'vitest'
 import {
-  lotFeeRecords, lotFees, lotHoldingQty, lotNetPnl, lotPnlBreakdown,
+  lotFeeRecords, lotFees, lotHoldingQty, lotNetPnl, lotPnlBreakdown, lotPosition, lotLevels,
   lotStopPctFromPrice, lotStopPrice, lotTargetPctFromPrice, lotTargetPrice, validateFeeRecords,
 } from './lots'
+
+describe('同一批次移动加权成本', () => {
+  const buy = { id: 'buy_1', kind: 'buy' as const, qty: 1, price: 70, amount: 2 }
+  const base = { cost_price: 69, qty: 2, fee_records: [buy] }
+
+  it('按股数加权，不提前舍入，编辑、删除后从初始成本重算', () => {
+    expect(lotPosition(base)?.cost).toBeCloseTo(69.33333333, 7)
+    expect(lotNetPnl(base, 70)).toBeCloseTo(0)
+    expect(lotPosition({ ...base, fee_records: [{ ...buy, price: 72 }] })?.cost).toBe(70)
+    expect(lotPosition({ ...base, fee_records: [] })?.cost).toBe(69)
+    const lot = { ...base, fee_records: [buy, { ...buy, id: 'buy_2', qty: 2, price: 67 },
+      { ...buy, id: 'sell', kind: 'sell' as const, qty: 2, price: 75 }] }
+    expect(lotPosition(lot)?.cost).toBeCloseTo(68.4)
+    expect(lotHoldingQty(lot)).toBe(3)
+    expect(lotPnlBreakdown(lot, 70)?.realized).toBeCloseTo(13.2)
+    expect(lotNetPnl(lot, 70)).toBeCloseTo(12)
+  })
+
+  it('按交易日期、同日录入顺序回放，清仓后重新建仓，历史卖出不受新成本影响', () => {
+    const records = [
+      { ...buy, id: 'later', price: 60, date: '2026-08-04' },
+      { ...buy, price: 71, date: '2026-08-03' },
+      { ...buy, id: 'sell', kind: 'sell' as const, qty: 2, price: 80, date: '2026-08-03' },
+    ]
+    const lot = { ...base, qty: 1, fee_records: records }
+    expect(lotPosition(lot)?.cost).toBe(60)
+    expect(lotPnlBreakdown(lot, 70)).toEqual({ realized: 20, unrealized: 10, fees: 6, total: 24 })
+    expect(records[0].id).toBe('later')
+    expect(validateFeeRecords([records[0], records[2]], 1)).toContain('不能超过持仓数量')
+    expect(lotNetPnl({ ...lot, fee_records: [records[0], records[2]] }, 70)).toBeNull()
+  })
+
+  it('指定价格不随加仓移动，旧指定价按初始成本还原，百分比按新均价换算', () => {
+    const lot = { ...base, target_pct: 10, stop_pct: 5, stop_mode: 'price' as const }
+    expect(lotLevels(lot, 70)).toMatchObject({ targetPrice: 77, stopPrice: 65.55 })
+    expect(lotLevels({ ...lot, target_mode: 'price', target_price: 79, stop_mode: 'pct' }, 80))
+      .toMatchObject({ targetPrice: 79, targetPct: -1.25, stopPrice: 76 })
+  })
+})
 
 describe('持仓提醒手续费', () => {
   const lot = {

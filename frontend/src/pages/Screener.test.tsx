@@ -84,6 +84,12 @@ class MockQuoteSource extends EventTarget {
   emit(event: string, revision: string) {
     this.dispatchEvent(new MessageEvent(event, { data: JSON.stringify({ revision }) }))
   }
+
+  emitDataUpdated(kinds: string[]) {
+    this.dispatchEvent(new MessageEvent('data_updated', {
+      data: JSON.stringify({ versions: { daily: 'stream:1' }, kinds }),
+    }))
+  }
 }
 
 function QuoteStream({ enabled }: { enabled: boolean }) {
@@ -342,6 +348,31 @@ it.each(['single', 'all'] as const)('refreshes %s strategy prices on ordinary qu
   await act(async () => { await vi.advanceTimersByTimeAsync(6_000) })
   expect(host.querySelector('output')?.textContent).toBe('000001.SZ 12 0.02')
   expect(api.screenerCachedSummary).toHaveBeenCalledTimes(1)
+})
+
+it('invalidates watchlist quotes when a daily data update completes', async () => {
+  vi.stubGlobal('EventSource', MockQuoteSource)
+  await render(false)
+  const invalidate = vi.spyOn(client, 'invalidateQueries')
+
+  await act(async () => MockQuoteSource.current.emitDataUpdated(['daily']))
+
+  expect(invalidate).toHaveBeenCalledWith(expect.objectContaining({
+    queryKey: ['watchlist-enriched'],
+    refetchType: 'active',
+  }))
+})
+
+it('does not invalidate self-selected quotes for a minute-only data update', async () => {
+  vi.stubGlobal('EventSource', MockQuoteSource)
+  await render(false)
+  const invalidate = vi.spyOn(client, 'invalidateQueries')
+
+  await act(async () => MockQuoteSource.current.emitDataUpdated(['minute']))
+
+  expect(invalidate).not.toHaveBeenCalledWith(expect.objectContaining({
+    queryKey: ['watchlist-enriched'],
+  }))
 })
 
 it('loads referenced ext_columns automatically and filters strategy rows via condition filter', async () => {

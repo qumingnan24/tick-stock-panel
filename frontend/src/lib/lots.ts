@@ -21,15 +21,11 @@ export function lotFees(lot: LotFeeSource): number {
 
 /** 当前持仓数量 = 初始数量 + 累计买入股数 − 累计卖出股数 (下限 0)。 */
 export function lotHoldingQty(lot: LotHoldingSource): number {
-  const bought = lotFeeRecords(lot).filter(rec => rec.kind === 'buy').reduce((sum, rec) => sum + (Number(rec.qty) || 0), 0)
-  const sold = lotFeeRecords(lot).filter(rec => rec.kind === 'sell').reduce((sum, rec) => sum + (Number(rec.qty) || 0), 0)
-  return Math.max(0, (lot.qty ?? 0) + bought - sold)
+  return lotPosition(lot)?.qty ?? 0
 }
 
 /** 交易记录校验: 金额/股数非负有限, 卖出股数不超过持仓。通过返回 null, 否则返回错误文案。 */
 export function validateFeeRecords(records: LotFeeRecord[], baseQty: number): string | null {
-  let bought = 0
-  let sold = 0
   for (const rec of records) {
     if (rec.amount == null || !Number.isFinite(Number(rec.amount)) || Number(rec.amount) < 0) {
       return '手续费金额必须是非负数字'
@@ -41,10 +37,8 @@ export function validateFeeRecords(records: LotFeeRecord[], baseQty: number): st
       return '成交价必须是正数字'
     }
     if (rec.date && Number.isNaN(new Date(rec.date).getTime())) return '日期格式无效'
-    if (rec.kind === 'buy') bought += Number(rec.qty)
-    else sold += Number(rec.qty)
   }
-  if (sold > baseQty + bought) return '卖出股数不能超过持仓数量 (初始数量 + 累计买入 − 累计卖出)'
+  if (!lotPosition({ qty: baseQty, fee_records: records })) return '卖出股数不能超过持仓数量，请检查交易日期和顺序'
   return null
 }
 
@@ -55,23 +49,41 @@ export interface LotPnlBreakdown {
   total: number
 }
 
-/** 盈亏拆分: 未实现 = (现价−成本)×持仓; 已实现 = 每笔卖出 (成交价−成本)×股数 (缺价按现价)。 */
-export function lotPnlBreakdown(lot: Pick<Lot, 'cost_price'> & LotHoldingSource, close?: number | null): LotPnlBreakdown | null {
-  if (close == null || !(lot.cost_price > 0)) return null
-  const cost = lot.cost_price
-  const holding = lotHoldingQty(lot)
-  let realized = 0
-  for (const rec of lotFeeRecords(lot)) {
-    if (rec.kind !== 'sell') continue
-    const qty = Number(rec.qty) || 0
-    if (qty <= 0) continue
-    const sellPrice = rec.price != null && Number(rec.price) > 0 ? Number(rec.price) : close
-    realized += (sellPrice - cost) * qty
+export function lotPosition(lot: LotHoldingSource & { cost_price?: number }, close?: number | null) {
+  const records = lotFeeRecords(lot)
+  const trades = records.filter(record => record.qty > 0)
+  if (trades.every(record => record.date)) {
+    trades.sort((left, right) => left.date!.localeCompare(right.date!))
   }
-  const unrealized = (close - cost) * holding
-  const fees = lotFees(lot)
-  if (holding <= 0 && realized === 0 && lotFeeRecords(lot).length === 0) return null
-  return { unrealized, realized, fees, total: unrealized + realized - fees }
+  let qty = lot.qty
+  let cost = lot.cost_price ?? 0
+  let realized = 0
+  for (const trade of trades) {
+    const shares = trade.qty
+    if (trade.kind === 'buy') {
+      if (trade.price != null && trade.price > 0) {
+        cost = qty ? (qty * cost + shares * trade.price) / (qty + shares) : trade.price
+      }
+      qty += shares
+    } else {
+      if (Math.abs(qty - shares) <= 1e-12 * Math.max(qty, shares)) qty = 0
+      else if (shares > qty) return null
+      else qty -= shares
+      const sale = trade.price ?? close
+      if (sale != null) realized += (sale - cost) * shares
+    }
+  }
+  let pnl: LotPnlBreakdown | null = null
+  if (close != null && cost > 0 && (lot.cost_price ?? 0) > 0 && (qty > 0 || records.length)) {
+    const unrealized = close * qty - cost * qty
+    const fees = lotFees(lot)
+    pnl = { unrealized, realized, fees, total: unrealized + realized - fees }
+  }
+  return { qty, cost, pnl }
+}
+
+export function lotPnlBreakdown(lot: Pick<Lot, 'cost_price'> & LotHoldingSource, close?: number | null): LotPnlBreakdown | null {
+  return lotPosition(lot, close)?.pnl ?? null
 }
 
 /** 实际盈亏合计 = 未实现 + 已实现 − 手续费。 */
@@ -101,4 +113,18 @@ export function lotTargetPrice(cost: number, pct: number): number | null {
 export function lotStopPrice(cost: number, pct: number): number | null {
   if (!Number.isFinite(cost) || !Number.isFinite(pct) || !(cost > 0)) return null
   return Math.max(0, Math.round(cost * (1 - pct / 100) * 1e4) / 1e4)
+}
+
+type LotLevelSource = Pick<Lot, 'cost_price' | 'target_pct' | 'stop_pct' | 'target_mode' | 'stop_mode' | 'target_price' | 'stop_price'>
+
+export function lotLevels(lot: LotLevelSource, cost: number) {
+  const fixedTarget = lot.target_mode === 'price'
+  const fixedStop = lot.stop_mode === 'price'
+  const targetPrice = (fixedTarget ? lot.target_price : null)
+    ?? (lot.target_pct > 0 ? lotTargetPrice(fixedTarget ? lot.cost_price : cost, lot.target_pct) : null)
+  const stopPrice = (fixedStop ? lot.stop_price : null)
+    ?? (lot.stop_pct !== 0 ? lotStopPrice(fixedStop ? lot.cost_price : cost, lot.stop_pct) : null)
+  const targetPct = fixedTarget && targetPrice != null ? lotTargetPctFromPrice(cost, targetPrice) : lot.target_pct
+  const stopPct = fixedStop && stopPrice != null ? lotStopPctFromPrice(cost, stopPrice) : lot.stop_pct
+  return { targetPrice, stopPrice, targetPct: targetPct ?? 0, stopPct: stopPct ?? 0 }
 }

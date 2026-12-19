@@ -92,6 +92,12 @@ async def _submit_job(repo, quote_service, make_run) -> dict:
             result = await loop.run_in_executor(_long_task_executor, run_with_capacity, job_id, _run)
             job_store.succeed(job_id, result)
             invalidate_storage_cache()
+            notify = getattr(qs, "notify_data_updated", None)
+            if callable(notify):
+                try:
+                    notify("daily")
+                except Exception:  # noqa: BLE001 -- notification failure must not fail a completed sync
+                    logger.warning("pipeline completed but daily update notification failed", exc_info=True)
         except JobCancelledError:
             # 已被 reap/手动取消终止: job 状态已由 terminate() 写为 failed,
             # 拉取线程在分块回调处自行退出, 这里无需(也无法)再写状态。

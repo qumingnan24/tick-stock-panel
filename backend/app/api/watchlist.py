@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import time
 from datetime import UTC, date, datetime
+from datetime import time as market_clock
 from typing import Callable, Literal
 
 import anyio
@@ -13,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from app.db_safe import quote_ident
 from app.market_time import CN_TZ, cn_today
+from app.markets import market_now
 from app.price_limits import (
     daily_candle_events,
     polars_is_risk_warning_name,
@@ -637,15 +639,42 @@ def watchlist_enriched(
             df = df.with_columns(pl.col("symbol").replace_strict(name_map, default=None, return_dtype=pl.Utf8).alias("name"))
 
     # 选择内置需要的列
+    from app.services.quote_freshness import QuoteFreshness
+
+    freshness = QuoteFreshness.for_request(request)
     quote_service = getattr(request.app.state, "quote_service", None)
     if foreign_symbols and quote_service is not None:
         live_frames = []
+        daily_dates = None
+        if {"date", "close"}.issubset(df.columns):
+            daily_dates = df.filter(pl.col("close").is_finite() & (pl.col("close") > 0)).select(
+                "symbol", pl.col("date").alias("_synced_daily_date"),
+            )
         for market, suffix in (("hk", ".HK"), ("us", ".US")):
             selected = [symbol for symbol in foreign_symbols if symbol.upper().endswith(suffix)]
-            if selected:
-                frame = quote_service.get_market_stock_quotes(market, selected)
-                if not frame.is_empty():
-                    live_frames.append(frame)
+            if not selected:
+                continue
+            frame = quote_service.get_market_stock_quotes(market, selected)
+            if frame.is_empty():
+                continue
+            if daily_dates is not None and {"date", "quote_ts"}.issubset(frame.columns):
+                now = market_now(market, freshness.now)
+                close_time = market_clock(16)
+                day = pl.col("date")
+                synced_day = pl.col("_synced_daily_date")
+                close_ts = day.dt.combine(close_time).dt.replace_time_zone(str(now.tzinfo)).dt.timestamp("ms")
+                before_close = (day == now.date()) & pl.lit(now.time() < close_time)
+                frame = (
+                    frame.join(daily_dates, on="symbol", how="left")
+                    .filter(
+                        synced_day.is_null()
+                        | (day > synced_day)
+                        | ((day == synced_day) & (before_close | (pl.col("quote_ts") >= close_ts)))
+                    )
+                    .drop("_synced_daily_date")
+                )
+            if not frame.is_empty():
+                live_frames.append(frame)
         if live_frames:
             live = pl.concat(live_frames, how="diagonal_relaxed")
             display_columns = ["symbol", "date", "close", "open", "high", "low", "prev_close",
@@ -808,9 +837,6 @@ def watchlist_enriched(
     df = df.sort("_sort_order").drop("_sort_order")
 
     rows = df.to_dicts()
-    from app.services.quote_freshness import QuoteFreshness
-
-    freshness = QuoteFreshness.for_request(request)
     for row in rows:
         row["quote_freshness"] = freshness.describe(row)
     elapsed = (time.perf_counter() - t0) * 1000

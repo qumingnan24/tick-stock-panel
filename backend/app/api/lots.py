@@ -47,8 +47,10 @@ class LotModel(BaseModel):
     buy_date: str | None = None
     target_pct: float = 0
     stop_pct: float = 0
-    target_mode: str = "pct"   # 止盈输入口径: pct(百分比) / price(价格, 前端按成本价换算成百分比)
-    stop_mode: str = "pct"     # 止损输入口径: pct(百分比) / price(止跌价)
+    target_mode: str = "pct"
+    stop_mode: str = "pct"
+    target_price: float | None = None
+    stop_price: float | None = None
     remind_date: str | None = None
     lead_days: int = 1
     fee_mode: str = "fixed"   # 目前仅支持 fixed; variable 预留, 校验拒绝

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useCallback, useSyncExternalStore } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import { SSE_INVALIDATE_PREFIXES, QK } from './queryKeys'
+import { DAILY_DATA_QUERY_PREFIXES, MINUTE_DATA_QUERY_PREFIXES, SSE_INVALIDATE_PREFIXES, QK } from './queryKeys'
 import { klineDailyLatestQueryOptions, mergeLatestKlineRow } from './kline'
 import { getQueryConfig } from './useQueryConfig'
 import { toast } from '@/components/Toast'
@@ -230,8 +230,29 @@ export function useQuoteStream(
         qc.invalidateQueries({ queryKey: QK.dataStatus })
       })
 
-      es.addEventListener('data_updated', () => {
-        void qc.invalidateQueries({ queryKey: QK.dataVersions })
+      es.addEventListener('data_updated', (e: MessageEvent) => {
+        const baseline = qc.getQueryData<{ versions: Record<string, string> }>(QK.dataVersions)
+        let dailyUpdated = true
+        let versions: Record<string, string> | undefined
+        try {
+          const { kinds, versions: snapshot } = JSON.parse(e.data)
+          dailyUpdated = !Array.isArray(kinds) || kinds.includes('daily')
+          if (typeof snapshot?.daily === 'string' && typeof snapshot?.minute === 'string') {
+            versions = { daily: snapshot.daily, minute: snapshot.minute }
+          }
+        } catch {
+          dailyUpdated = true
+        }
+        if (dailyUpdated && !baseline?.versions.daily) {
+          void qc.invalidateQueries({ queryKey: ['watchlist-enriched'], refetchType: refetchType() })
+          void qc.invalidateQueries({ queryKey: QK.lotsKlinePrefix, refetchType: refetchType() })
+        }
+        if (versions) {
+          void qc.cancelQueries({ queryKey: QK.dataVersions })
+          qc.setQueryData(QK.dataVersions, { versions })
+        } else {
+          void qc.invalidateQueries({ queryKey: QK.dataVersions })
+        }
       })
 
       es.addEventListener('depth_updated', () => {
@@ -292,6 +313,13 @@ export function useQuoteStream(
       if (document.visibilityState === 'hidden') return
       void qc.invalidateQueries({ queryKey: QK.dataVersions })
       invalidatePrefixes(SSE_INVALIDATE_PREFIXES.filter(p => pagesRef.current?.[p] !== false))
+      void qc.refetchQueries({
+        type: 'active',
+        predicate: query => {
+          const prefix = String(query.queryKey[0])
+          return query.state.isInvalidated && (DAILY_DATA_QUERY_PREFIXES.has(prefix) || MINUTE_DATA_QUERY_PREFIXES.has(prefix))
+        },
+      }, { cancelRefetch: false })
       refreshStrategies()
     }
     document.addEventListener('visibilitychange', onVisibility)

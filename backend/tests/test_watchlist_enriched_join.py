@@ -749,3 +749,50 @@ def test_us_snapshot_replaces_prepared_daily_flag_and_retains_actual_delay(monke
     assert not rows["AAPL.US"]["prepared_daily"]
     assert rows["AAPL.US"]["quote_freshness"]["state"] == "delayed"
     assert rows["AAPL.US"]["quote_freshness"]["quote_ts"] == stamp
+
+
+@pytest.mark.parametrize(("snapshot_day", "snapshot_hour", "expected_close"), [
+    (14, 16, 125.0),
+    (15, 15, 125.0),
+    (15, 16, 124.14),
+])
+def test_us_snapshot_only_overrides_daily_close_when_not_older(monkeypatch, snapshot_day, snapshot_hour, expected_close):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from app.market_time import CN_TZ
+
+    now = datetime(2026, 12, 16, 10, 0, tzinfo=CN_TZ)
+    snapshot_date = date(2026, 12, snapshot_day)
+    quote_stamp = int(datetime(
+        2026, 12, snapshot_day, snapshot_hour, 0, tzinfo=ZoneInfo("America/New_York"),
+    ).timestamp() * 1000)
+    monkeypatch.setattr("app.services.quote_freshness.cn_now", lambda: now)
+    monkeypatch.setattr(wl_api.watchlist, "list_symbols", lambda: [{"symbol": "AAPL.US"}])
+    daily_date = date(2026, 12, 15)
+    repo = _FakeRepo(pl.DataFrame(schema={"symbol": pl.Utf8}), None)
+    repo.get_enriched_latest_market = lambda *_args: (
+        pl.DataFrame({
+            "symbol": ["AAPL.US"], "date": [daily_date], "close": [125.0],
+            "prev_close": [123.0], "change_pct": [2 / 123],
+        }),
+        daily_date,
+    )
+    old_snapshot = pl.DataFrame({
+        "symbol": ["AAPL.US"], "date": [snapshot_date],
+        "close": [124.14], "quote_ts": [quote_stamp],
+    })
+    request = _make_request(repo)
+    request.app.state.quote_service = SimpleNamespace(
+        _enabled=True,
+        _paused=False,
+        _interval=6,
+        get_market_stock_quotes=lambda *_args: old_snapshot,
+    )
+
+    row, = wl_api.watchlist_enriched(request, ext_columns=None)["rows"]
+
+    assert row["close"] == expected_close
+    assert row["date"] == daily_date
+    assert row["quote_freshness"]["data_date"] == daily_date.isoformat()
+    assert row["quote_freshness"]["state"] != "stale"

@@ -36,6 +36,8 @@ it('independent windows refresh only changed datasets, including when quote poll
   for (const client of clients) {
     client.setQueryData(['minute-batch'], { data: {} })
     client.setQueryData(['watchlist-enriched', ''], { rows: [] })
+    client.setQueryData(QK.lotsKline('AAPL.US'), { data: {} })
+    client.setQueryData(QK.lots, { lots: [] })
     client.setQueryData(['financials'], {})
   }
   versions = { ...versions, minute: 'server:2' }
@@ -44,12 +46,17 @@ it('independent windows refresh only changed datasets, including when quote poll
   for (const client of clients) {
     expect(client.getQueryState(['minute-batch'])?.isInvalidated).toBe(true)
     expect(client.getQueryState(['watchlist-enriched', ''])?.isInvalidated).toBe(false)
+    expect(client.getQueryState(QK.lotsKline('AAPL.US'))?.isInvalidated).toBe(false)
     expect(client.getQueryState(['financials'])?.isInvalidated).toBe(false)
   }
   versions = { ...versions, daily: 'server:2' }
   await act(async () => { await Promise.all(clients.map(client => client.invalidateQueries({ queryKey: QK.dataVersions }))) })
   await tick()
   expect(clients.every(client => client.getQueryState(['watchlist-enriched', ''])?.isInvalidated)).toBe(true)
+  for (const client of clients) {
+    expect(client.getQueryState(QK.lotsKline('AAPL.US'))?.isInvalidated).toBe(true)
+    expect(client.getQueryState(QK.lots)?.isInvalidated).toBe(false)
+  }
 })
 
 it('does not invalidate queries on initial mount baseline', async () => {

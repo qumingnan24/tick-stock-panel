@@ -1253,7 +1253,6 @@ export interface LotFeeRecord {
   note?: string | null
 }
 
-// 批次登记 (薄批次, 页面名"持仓提醒") — 只作监控规则生成的载体, 不做任何会计
 export interface Lot {
   id: string
   symbol: string
@@ -1262,8 +1261,10 @@ export interface Lot {
   buy_date?: string | null
   target_pct: number
   stop_pct: number
-  target_mode?: 'pct' | 'price'   // 止盈输入口径: 百分比 / 价格 (价格由前端按成本价换算成百分比保存)
-  stop_mode?: 'pct' | 'price'     // 止损输入口径: 百分比 / 止跌价
+  target_mode?: 'pct' | 'price'
+  stop_mode?: 'pct' | 'price'
+  target_price?: number | null
+  stop_price?: number | null
   remind_date?: string | null
   lead_days: number
   fee_mode?: 'fixed' | 'variable'   // 目前仅支持 fixed

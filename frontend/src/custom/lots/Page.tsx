@@ -8,7 +8,7 @@ import { QK } from '@/lib/queryKeys'
 import { cn } from '@/lib/cn'
 import { fmtPct, fmtPrice, priceColorClass } from '@/lib/format'
 import {
-  lotFeeRecords, lotFees, lotHoldingQty, lotPnlBreakdown,
+  lotFeeRecords, lotFees, lotPosition, lotLevels, type LotPnlBreakdown,
   lotStopPctFromPrice, lotStopPrice, lotTargetPctFromPrice, lotTargetPrice, validateFeeRecords,
 } from '@/lib/lots'
 import { PageHeader } from '@/components/PageHeader'
@@ -69,12 +69,11 @@ function LevelHint({ mode, kind, cost, price, pct }: { mode: LevelMode; kind: 't
       const converted = isTarget ? lotTargetPctFromPrice(cost, price) : lotStopPctFromPrice(cost, price)
       if (converted == null) return <span>按成本价自动换算盈亏百分比</span>
       if (isTarget) {
-        if (converted > 0) return <span className="text-secondary">按成本价换算 ≈ {fmtPct(converted / 100)}</span>
-        return <span className="text-danger">止盈价必须高于成本价</span>
+        return <span className={converted > 0 ? 'text-secondary' : 'text-warning'}>相对持仓均价 ≈ {fmtPct(converted / 100)}</span>
       }
       if (converted > 0) return <span className="text-secondary">按成本价换算 ≈ {fmtPct(converted / 100)}</span>
-      if (converted < 0) return <span className="text-secondary">高于成本价, 锁盈线 ≈ +{fmtPct(Math.abs(converted) / 100)}</span>
-      return <span className="text-danger">止跌价等于成本价, 不生成止损监控</span>
+      if (converted < 0) return <span className="text-secondary">高于成本价, 锁盈线 ≈ {fmtPct(Math.abs(converted) / 100)}</span>
+      return <span className="text-warning">止跌价等于当前持仓均价</span>
     }
     return <span>按成本价自动换算盈亏百分比</span>
   }
@@ -104,8 +103,7 @@ function CostPnL({ close, cost }: { close?: number; cost: number }) {
 }
 
 /** 实际盈亏金额 = 未实现 + 已实现 − 手续费; 悬停展示拆分明细, 有已实现/手续费时附小字 */
-function ActualPnL({ lot, close }: { lot: Lot; close?: number }) {
-  const bd = lotPnlBreakdown(lot, close)
+function ActualPnL({ breakdown: bd }: { breakdown?: LotPnlBreakdown | null }) {
   if (bd == null) return <span className="text-muted/60">—</span>
   return (
     <span
@@ -124,7 +122,7 @@ type LotColKey = 'symbol' | 'holding' | 'cost' | 'price' | 'pnl_pct' | 'pnl' | '
 const LOT_COLUMNS: { key: LotColKey; label: string; title?: string; fixed?: boolean }[] = [
   { key: 'symbol', label: '标的', fixed: true },
   { key: 'holding', label: '持仓数量', title: '初始数量 + 累计买入 − 累计卖出' },
-  { key: 'cost', label: '成本价' },
+  { key: 'cost', label: '成本价', title: '当前持仓的移动加权平均价，不含手续费' },
   { key: 'price', label: '现价' },
   { key: 'pnl_pct', label: '盈亏%' },
   { key: 'pnl', label: '实际盈亏', title: '(现价−成本)×当前持仓 + 已实现 − 手续费' },
@@ -212,20 +210,26 @@ export function Lots() {
     return m
   }, [dailyQuery.data])
 
-  // 汇总统计: 实际盈亏 = 盈利 − 亏损 (各批次实际盈亏按正负分开合计, 现价缺失的批次未计入)
+  const rows = useMemo(() => sortedLots.map(lot => {
+    const close = lastPrices[lot.symbol]
+    const position = lotPosition(lot, close)
+    const levels = position && lotLevels(lot, position.cost)
+    return { lot, close, position, levels }
+  }), [sortedLots, lastPrices])
+
   const pnlStats = useMemo(() => {
     let profit = 0
     let loss = 0
     let counted = 0
-    for (const lot of sortedLots) {
-      const total = lotPnlBreakdown(lot, lastPrices[lot.symbol])?.total
+    for (const { position } of rows) {
+      const total = position?.pnl?.total
       if (total == null) continue
       counted += 1
       if (total > 0) profit += total
       else if (total < 0) loss -= total
     }
     return { profit, loss, net: profit - loss, counted }
-  }, [sortedLots, lastPrices])
+  }, [rows])
 
   const del = useMutation({
     mutationFn: api.lotDelete,
@@ -325,7 +329,7 @@ export function Lots() {
                     </tr>
                   </thead>
                   <tbody>
-                    {sortedLots.map(lot => (
+                    {rows.map(({ lot, close, position, levels }) => (
                       <tr key={lot.id} className="border-t border-border transition-colors duration-150 ease-smooth hover:bg-elevated/50">
                         {isColumnVisible('symbol') && (
                           <td className="px-3 py-2.5">
@@ -340,28 +344,33 @@ export function Lots() {
                             </button>
                           </td>
                         )}
-                        {isColumnVisible('holding') && <td className="px-3 py-2.5 text-right"><HoldingQty lot={lot} /></td>}
-                        {isColumnVisible('cost') && <td className="px-3 py-2.5 text-right font-mono text-foreground">{lot.cost_price}</td>}
-                        {isColumnVisible('price') && <td className="px-3 py-2.5 text-right font-mono text-secondary">{lastPrices[lot.symbol] != null ? fmtPrice(lastPrices[lot.symbol]) : '—'}</td>}
-                        {isColumnVisible('pnl_pct') && <td className="px-3 py-2.5 text-right"><CostPnL close={lastPrices[lot.symbol]} cost={lot.cost_price} /></td>}
-                        {isColumnVisible('pnl') && <td className="px-3 py-2.5 text-right"><ActualPnL lot={lot} close={lastPrices[lot.symbol]} /></td>}
+                        {isColumnVisible('holding') && <td className="px-3 py-2.5 text-right">
+                          {position ? <HoldingQty lot={lot} holding={position.qty} /> : <span className="text-warning">请核对交易顺序</span>}
+                        </td>}
+                        {isColumnVisible('cost') && <td className="px-3 py-2.5 text-right font-mono text-foreground"
+                          title={`初始成本 ${lot.cost_price} · 持仓均价 ${fmtPrice(position?.cost, 6)}（不含手续费）`}>
+                          {fmtPrice(position?.cost)}
+                        </td>}
+                        {isColumnVisible('price') && <td className="px-3 py-2.5 text-right font-mono text-secondary">{fmtPrice(close)}</td>}
+                        {isColumnVisible('pnl_pct') && <td className="px-3 py-2.5 text-right"><CostPnL close={close} cost={position?.cost ?? 0} /></td>}
+                        {isColumnVisible('pnl') && <td className="px-3 py-2.5 text-right"><ActualPnL breakdown={position?.pnl} /></td>}
                         {isColumnVisible('fees') && <td className="px-3 py-2.5 text-right"><FeeSummary lot={lot} onManage={() => setFeeLot(lot)} /></td>}
                         {isColumnVisible('target') && (
                           <td className="px-3 py-2.5 text-right">
                             <span className="inline-flex flex-col items-end font-mono leading-tight text-bull">
-                              <span>{lot.target_pct > 0 ? `${lot.target_pct}%` : '—'}</span>
-                              {lot.target_pct > 0 && lot.cost_price > 0 && (
-                                <span className="text-[9px] text-muted" title="止盈触发价">{fmtPrice(lotTargetPrice(lot.cost_price, lot.target_pct))}</span>
+                              <span>{levels?.targetPrice != null ? `${Number(levels.targetPct.toFixed(4))}%` : '—'}</span>
+                              {levels?.targetPrice != null && (
+                                <span className="text-[9px] text-muted" title="止盈触发价">{fmtPrice(levels.targetPrice)}</span>
                               )}
                             </span>
                           </td>
                         )}
                         {isColumnVisible('stop') && (
                           <td className="px-3 py-2.5 text-right">
-                            <span className={cn('inline-flex flex-col items-end font-mono leading-tight', lot.stop_pct > 0 ? 'text-bear' : 'text-bull')}>
-                              <span>{lot.stop_pct > 0 ? `${lot.stop_pct}%` : lot.stop_pct < 0 ? `锁盈 ${Math.abs(lot.stop_pct)}%` : '—'}</span>
-                              {lot.stop_pct !== 0 && lot.cost_price > 0 && (
-                                <span className="text-[9px] text-muted" title="止损触发价">{fmtPrice(lotStopPrice(lot.cost_price, lot.stop_pct))}</span>
+                            <span className={cn('inline-flex flex-col items-end font-mono leading-tight', levels && levels.stopPct > 0 ? 'text-bear' : 'text-bull')}>
+                              <span>{levels?.stopPrice != null ? `${levels.stopPct < 0 ? '锁盈 ' : ''}${Math.abs(Number(levels.stopPct.toFixed(4)))}%` : '—'}</span>
+                              {levels?.stopPrice != null && (
+                                <span className="text-[9px] text-muted" title="止损触发价">{fmtPrice(levels.stopPrice)}</span>
                               )}
                             </span>
                           </td>
@@ -477,11 +486,10 @@ function FeeSummary({ lot, onManage }: { lot: Lot; onManage: () => void }) {
 }
 
 /** 持仓数量列: 当前持仓 + 买入/卖出调整明细 */
-function HoldingQty({ lot }: { lot: Lot }) {
+function HoldingQty({ lot, holding }: { lot: Lot; holding: number }) {
   const records = lotFeeRecords(lot)
   const bought = records.filter(rec => rec.kind === 'buy').reduce((sum, rec) => sum + (Number(rec.qty) || 0), 0)
   const sold = records.filter(rec => rec.kind === 'sell').reduce((sum, rec) => sum + (Number(rec.qty) || 0), 0)
-  const holding = lotHoldingQty(lot)
   const hasTrades = bought > 0 || sold > 0
   return (
     <span
@@ -554,9 +562,10 @@ function ColumnsDialog({ hidden, onToggle, onReset, onClose }: {
 }
 
 /** 交易手续费记录编辑器: 每笔买入/卖出各一条, 可增删改 */
-function FeeRecordsEditor({ records, onChange }: {
+function FeeRecordsEditor({ records, onChange, position }: {
   records: LotFeeRecord[]
   onChange: (records: LotFeeRecord[]) => void
+  position: ReturnType<typeof lotPosition>
 }) {
   const update = (id: string, patch: Partial<LotFeeRecord>) =>
     onChange(records.map(rec => rec.id === id ? { ...rec, ...patch } : rec))
@@ -570,7 +579,7 @@ function FeeRecordsEditor({ records, onChange }: {
         </div>
       )}
       {records.map(rec => (
-        <div key={rec.id} className="flex items-center gap-2">
+        <div key={rec.id} className="grid grid-cols-3 items-center gap-2 sm:grid-cols-[5rem_1fr_1fr_1fr_8.5rem_auto] [&>input]:min-w-0 [&>input]:w-full">
           <select
             value={rec.kind}
             onChange={e => update(rec.id, { kind: e.target.value as 'buy' | 'sell' })}
@@ -589,7 +598,7 @@ function FeeRecordsEditor({ records, onChange }: {
             className="h-8 w-20 shrink-0 rounded-btn border border-border bg-base px-2 text-xs text-foreground"
           />
           <input
-            type="number" min={0} step="any" placeholder="金额"
+            type="number" min={0} step="any" placeholder="手续费"
             value={rec.amount || ''}
             onChange={e => update(rec.id, { amount: parseFloat(e.target.value) || 0 })}
             aria-label="手续费金额"
@@ -600,7 +609,7 @@ function FeeRecordsEditor({ records, onChange }: {
             value={rec.price ?? ''}
             onChange={e => update(rec.id, { price: e.target.value === '' ? null : (parseFloat(e.target.value) || 0) })}
             aria-label="成交价"
-            title="成交价: 卖出按此价计算已实现盈亏, 未填按现价"
+            title={rec.kind === 'buy' ? '本次买入单价，未填沿用当时的持仓均价' : '卖出单价，未填按现价计算已实现盈亏'}
             className="h-8 w-20 shrink-0 rounded-btn border border-border bg-base px-2 text-xs text-foreground"
           />
           <input
@@ -634,9 +643,16 @@ function FeeRecordsEditor({ records, onChange }: {
           <Plus className="h-3 w-3" />卖出一笔
         </button>
       </div>
-      <span className="block text-[10px] text-muted leading-relaxed">
-        固定手续费按“笔”计: 一次买入/卖出不论股数只收一笔; 分多次交易各记一条 (含本次股数与成交价)。持仓数量 = 初始数量 + 累计买入 − 累计卖出; 实际盈亏 = (现价−成本价)×当前持仓 + 已实现盈亏(卖出按成交价计, 未填按现价) − 全部手续费, 增删改后自动重算。变动手续费暂未支持。
-      </span>
+      <output className="flex flex-wrap justify-between gap-2 rounded-btn bg-base px-3 py-2 text-xs text-secondary">
+        {position ? <>
+          <span>持仓数量 <strong className="font-mono text-foreground">{position.qty}</strong> 股</span>
+          <span>持仓均价 <strong className="font-mono text-foreground">{position.cost > 0 ? fmtPrice(position.cost) : '—'}</strong></span>
+        </> : <span className="text-danger">卖出股数超过当时持仓，请检查交易日期和顺序</span>}
+      </output>
+      <p className="text-[10px] text-muted leading-relaxed">
+        买入按股数加权，卖出不改变均价。未填成交价时，买入沿用当时均价，卖出按现价计算。手续费按笔从盈亏中扣除。
+        日期填全时按日期计算，同日或日期不全时按录入顺序计算。
+      </p>
     </div>
   )
 }
@@ -662,13 +678,13 @@ function FeeRecordsDialog({ lot, onClose }: { lot: Lot; onClose: () => void }) {
     save.mutate(records)
   }
   return (
-    <Modal onClose={onClose} ariaLabel="管理手续费记录" panelClassName="w-[92vw] max-w-md bg-surface border border-border rounded-card shadow-xl">
+    <Modal onClose={onClose} ariaLabel="管理手续费记录" panelClassName="w-[92vw] max-w-xl max-h-[90vh] overflow-y-auto bg-surface border border-border rounded-card shadow-xl">
       <div className="flex items-center justify-between border-b border-border/60 px-4 py-3">
         <span className="text-sm font-medium text-foreground">手续费记录 · <span className="font-mono text-xs text-secondary">{lot.symbol}</span></span>
-        <span className="text-[10px] text-muted">保存后自动重算实际盈亏</span>
+        <span className="text-[10px] text-muted">保存后更新盈亏和提醒</span>
       </div>
       <div className="space-y-3 px-4 py-4">
-        <FeeRecordsEditor records={records} onChange={setRecords} />
+        <FeeRecordsEditor records={records} onChange={setRecords} position={lotPosition({ ...lot, fee_records: records })} />
         {error && <div className="rounded border border-danger/30 bg-danger/10 px-3 py-2 text-[11px] text-danger">{error}</div>}
       </div>
       <div className="flex items-center justify-end gap-2 border-t border-border/60 px-4 py-3">
@@ -693,6 +709,7 @@ function LotDialog({ lot, onClose }: { lot: Lot; onClose: () => void }) {
   const [feeRecords, setFeeRecords] = useState<LotFeeRecord[]>(() => lotFeeRecords(lot).map(rec => ({ ...rec })))
   const [targetMode, setTargetMode] = useState<LevelMode>(() => (lot.target_mode === 'price' ? 'price' : 'pct'))
   const [stopMode, setStopMode] = useState<LevelMode>(() => (lot.stop_mode === 'price' ? 'price' : 'pct'))
+  const initialLevels = useMemo(() => lotLevels(lot, lotPosition(lot)?.cost ?? lot.cost_price), [lot])
 
   // 数字字段用本地字符串承载 (可先清空再输入), 提交时才解析成数值;
   // 否则受控 number + parseFloat 会在清空瞬间把值塞回 0, 导致「0 去不掉」。
@@ -700,9 +717,8 @@ function LotDialog({ lot, onClose }: { lot: Lot; onClose: () => void }) {
     const f = (v: number | undefined | null) => (v == null || v === 0 ? '' : String(v))
     return {
       qty: f(lot.qty), cost_price: f(lot.cost_price),
-      target_pct: f(lot.target_pct), stop_pct: f(lot.stop_pct),
-      target_price: f(lot.target_pct > 0 ? lotTargetPrice(lot.cost_price, lot.target_pct) : null),
-      stop_price: f(lot.stop_pct !== 0 ? lotStopPrice(lot.cost_price, lot.stop_pct) : null),
+      target_pct: f(initialLevels.targetPct), stop_pct: f(initialLevels.stopPct),
+      target_price: f(initialLevels.targetPrice), stop_price: f(initialLevels.stopPrice),
       lead_days: f(lot.lead_days),
     }
   })
@@ -732,40 +748,47 @@ function LotDialog({ lot, onClose }: { lot: Lot; onClose: () => void }) {
     return Number.isFinite(n) ? n : 0
   }
 
+  const initialCost = parseNum(nums.cost_price)
+  const qty = parseNum(nums.qty)
+  const position = lotPosition({ qty, cost_price: initialCost, fee_records: feeRecords })
+  const cost = position?.cost ?? 0
+
   const submit = () => {
     setError('')
     if (!draft.symbol.trim()) return setError('请选择标的')
-    const cost = parseNum(nums.cost_price)
-    if (!(cost > 0)) return setError('成本价必须为正数')
-    const qty = parseNum(nums.qty)
+    if (!(initialCost > 0)) return setError('初始成本价必须为正数')
     const leadDays = Math.floor(parseNum(nums.lead_days))
     if (qty < 0 || leadDays < 0) return setError('数量 / 提前天数不能为负数')
+    const feeProblem = validateFeeRecords(feeRecords, qty)
+    if (feeProblem) return setError(feeProblem)
 
-    // 止盈/止损: 价格模式按成本价自动换算盈亏百分比, 百分比仍为唯一存储口径
-    let targetPct = parseNum(nums.target_pct)
-    let stopPct = parseNum(nums.stop_pct)
-    const targetPriceText = (nums.target_price ?? '').trim()
-    const stopPriceText = (nums.stop_price ?? '').trim()
-    if (targetMode === 'price' && targetPriceText !== '') {
-      const price = parseNum(targetPriceText)
-      if (price <= 0) return setError('止盈价必须为正数')
-      const pct = lotTargetPctFromPrice(cost, price)
-      if (pct == null || pct <= 0) return setError('止盈价必须高于成本价')
-      targetPct = Math.round(pct * 1e6) / 1e6
+    const targetPrice = targetMode === 'price' && nums.target_price ? parseNum(nums.target_price) : null
+    const stopPrice = stopMode === 'price' && nums.stop_price ? parseNum(nums.stop_price) : null
+    let targetPct = targetMode === 'pct' ? parseNum(nums.target_pct) : 0
+    let stopPct = stopMode === 'pct' ? parseNum(nums.stop_pct) : 0
+    if (targetPrice != null) {
+      const converted = lotTargetPctFromPrice(cost, targetPrice)
+      if (converted == null) return setError('止盈价必须为正数')
+      if (converted <= 0 && !(lot.target_mode === 'price' && targetPrice === initialLevels.targetPrice)) {
+        return setError('止盈价必须高于持仓均价')
+      }
+      targetPct = converted
     }
-    if (stopMode === 'price' && stopPriceText !== '') {
-      const price = parseNum(stopPriceText)
-      if (price <= 0) return setError('止跌价必须为正数')
-      const pct = lotStopPctFromPrice(cost, price)
-      if (pct == null) return setError('止跌价无效')
-      if (pct === 0) return setError('止跌价不能等于成本价 (否则无监控点)')
-      stopPct = Math.round(pct * 1e6) / 1e6
+    if (stopPrice != null) {
+      const converted = lotStopPctFromPrice(cost, stopPrice)
+      if (converted == null) return setError('止跌价必须为正数')
+      if (converted === 0 && !(lot.stop_mode === 'price' && stopPrice === initialLevels.stopPrice)) {
+        return setError('止跌价不能等于持仓均价')
+      }
+      stopPct = converted
     }
-    if (targetPct < 0) return setError('止盈% 不能为负数 (止盈价须高于成本价)')
+    if (targetMode === 'pct' && targetPct < 0) return setError('止盈% 不能为负数')
 
     const vals: Partial<Lot> = {
       qty,
-      cost_price: cost,
+      cost_price: initialCost,
+      target_price: targetPrice,
+      stop_price: stopPrice,
       target_pct: targetPct,
       stop_pct: stopPct,
       target_mode: targetMode,
@@ -773,16 +796,14 @@ function LotDialog({ lot, onClose }: { lot: Lot; onClose: () => void }) {
       lead_days: leadDays,
       fee_records: feeRecords,
     }
-    const feeProblem = validateFeeRecords(feeRecords, vals.qty ?? 0)
-    if (feeProblem) return setError(feeProblem)
-    if (!((vals.target_pct ?? 0) > 0 || (vals.stop_pct ?? 0) !== 0 || draft.remind_date)) {
+    if (!(targetPrice || stopPrice || targetPct > 0 || stopPct !== 0 || draft.remind_date)) {
       return setError('止盈 / 止损 / 到期日 至少设置一项')
     }
     save.mutate(vals)
   }
 
   return (
-    <Modal onClose={onClose} ariaLabel={lot.id ? '编辑批次' : '新增批次'} panelClassName="w-[92vw] max-w-md bg-surface border border-border rounded-card shadow-xl">
+    <Modal onClose={onClose} ariaLabel={lot.id ? '编辑批次' : '新增批次'} panelClassName="w-[92vw] max-w-xl max-h-[90vh] overflow-y-auto bg-surface border border-border rounded-card shadow-xl">
       <div className="flex items-center justify-between border-b border-border/60 px-4 py-3">
         <span className="text-sm font-medium text-foreground">{lot.id ? '编辑批次' : '新增批次'}</span>
         <span className="text-[10px] text-muted">保存后自动同步监控规则</span>
@@ -831,10 +852,10 @@ function LotDialog({ lot, onClose }: { lot: Lot; onClose: () => void }) {
           <label className="space-y-1.5">
             <span className="text-[11px] text-muted">数量 (初始持仓)</span>
             <input type="number" min={0} placeholder="0" {...numField('qty')} className="h-9 w-full rounded-btn border border-border bg-base px-3 text-xs text-foreground" />
-            <span className="block text-[10px] text-muted">后续买入/卖出在下方手续费记录中按笔登记股数, 持仓数量随之增减。</span>
+            <span className="block text-[10px] text-muted">后续加仓在下方记录，不重复填写初始持仓。</span>
           </label>
           <label className="space-y-1.5">
-            <span className="text-[11px] text-muted">成本价</span>
+            <span className="text-[11px] text-muted">初始成本价</span>
             <input type="number" min={0} step="any" placeholder="0" {...numField('cost_price')} className="h-9 w-full rounded-btn border border-border bg-base px-3 text-xs text-foreground" />
           </label>
           <label className="space-y-1.5">
@@ -846,14 +867,14 @@ function LotDialog({ lot, onClose }: { lot: Lot; onClose: () => void }) {
               <>
                 <input type="number" min={0} step="any" placeholder="0" {...numField('target_price')} className="h-9 w-full rounded-btn border border-border bg-base px-3 text-xs text-foreground" />
                 <span className="block min-h-[14px] text-[10px] text-muted">
-                  <LevelHint mode="price" kind="target" cost={parseNum(nums.cost_price)} price={parseNum(nums.target_price)} pct={0} />
+                  <LevelHint mode="price" kind="target" cost={cost} price={parseNum(nums.target_price)} pct={0} />
                 </span>
               </>
             ) : (
               <>
                 <input type="number" min={0} step="any" placeholder="0" {...numField('target_pct')} className="h-9 w-full rounded-btn border border-border bg-base px-3 text-xs text-foreground" />
                 <span className="block min-h-[14px] text-[10px] text-muted">
-                  <LevelHint mode="pct" kind="target" cost={parseNum(nums.cost_price)} price={0} pct={parseNum(nums.target_pct)} />
+                  <LevelHint mode="pct" kind="target" cost={cost} price={0} pct={parseNum(nums.target_pct)} />
                 </span>
               </>
             )}
@@ -867,14 +888,14 @@ function LotDialog({ lot, onClose }: { lot: Lot; onClose: () => void }) {
               <>
                 <input type="number" min={0} step="any" placeholder="0" {...numField('stop_price')} className="h-9 w-full rounded-btn border border-border bg-base px-3 text-xs text-foreground" />
                 <span className="block min-h-[14px] text-[10px] text-muted">
-                  <LevelHint mode="price" kind="stop" cost={parseNum(nums.cost_price)} price={parseNum(nums.stop_price)} pct={0} />
+                  <LevelHint mode="price" kind="stop" cost={cost} price={parseNum(nums.stop_price)} pct={0} />
                 </span>
               </>
             ) : (
               <>
                 <input type="number" step="any" placeholder="0" {...numField('stop_pct')} className="h-9 w-full rounded-btn border border-border bg-base px-3 text-xs text-foreground" />
                 <span className="block min-h-[14px] text-[10px] text-muted">
-                  <LevelHint mode="pct" kind="stop" cost={parseNum(nums.cost_price)} price={0} pct={parseNum(nums.stop_pct)} />
+                  <LevelHint mode="pct" kind="stop" cost={cost} price={0} pct={parseNum(nums.stop_pct)} />
                 </span>
               </>
             )}
@@ -886,7 +907,7 @@ function LotDialog({ lot, onClose }: { lot: Lot; onClose: () => void }) {
             <span className="text-[11px] text-muted">手续费交易记录</span>
             <span className="text-[10px] text-muted">固定 · 按笔计 · 变动暂未支持</span>
           </div>
-          <FeeRecordsEditor records={feeRecords} onChange={setFeeRecords} />
+          <FeeRecordsEditor records={feeRecords} onChange={setFeeRecords} position={position} />
         </div>
 
         <div className="grid grid-cols-2 gap-3">

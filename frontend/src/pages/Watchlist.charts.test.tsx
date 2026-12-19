@@ -6,15 +6,16 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { api, type KlineRow } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
+import { useQuoteStream } from '@/lib/useQuoteStream'
 import { useWatchlistDailyBatch } from '@/lib/useWatchlistDailyBatch'
 import { Watchlist } from './Watchlist'
 
 vi.mock('@/extensions/ExtensionSlot', () => ({ ExtensionSlot: () => null }))
-const config = vi.hoisted(() => ({ days: 12 }))
+const config = vi.hoisted(() => ({ days: 12, showPrice: false }))
 vi.mock('@/lib/watchlist-columns', async importOriginal => {
   const mod = await importOriginal<typeof import('@/lib/watchlist-columns')>()
   return { ...mod, loadColumnConfig: async () => mod.BUILTIN_COLUMNS
-    .filter(c => ['builtin:symbol', 'builtin:candle', 'builtin:intraday'].includes(c.id))
+    .filter(c => ['builtin:symbol', 'builtin:candle', 'builtin:intraday'].includes(c.id) || (config.showPrice && c.id === 'builtin:price'))
     .map(c => ({ ...c, visible: true, ...(c.id === 'builtin:candle' && { candleConfig: { days: config.days } }) })) }
 })
 vi.mock('@/lib/useSharedQueries', () => ({
@@ -39,6 +40,7 @@ let client: QueryClient
 
 beforeEach(() => {
   config.days = 12
+  config.showPrice = false
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   vi.useFakeTimers()
   document.body.append(host)
@@ -65,6 +67,53 @@ it('keeps the one-day watchlist candle and refreshes its volume when the trading
   await settle()
   expect(bars()).toEqual([{ ...daily[1], date: '2026-11-05', volume: 43 }])
   expect(history).toHaveBeenCalledTimes(1)
+})
+
+it.each([false, true])('同步后自选更新美股现价，后台只在切回时刷新（后台：%s）', async hidden => {
+  config.showPrice = true
+  config.days = 1
+  const symbol = 'AAPL.US'
+  let currentQuote = { ...daily[1], close: 10.25 }
+  const stream = new EventTarget()
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+  vi.stubGlobal('EventSource', class { constructor() { return Object.assign(stream, { close() {} }) } })
+  vi.stubGlobal('fetch', vi.fn(async () => new Response('{}')))
+  vi.spyOn(api, 'dataVersions')
+    .mockResolvedValueOnce({ versions: { daily: 'server:1', minute: 'server:1' } })
+    .mockRejectedValue(new Error('版本接口暂不可用'))
+  vi.spyOn(api, 'watchlistList').mockResolvedValue({ symbols: [{ symbol, added_at: daily[0].date }] })
+  vi.spyOn(api, 'watchlistGroups').mockResolvedValue({ groups: [] })
+  vi.spyOn(api, 'klineDailyBatch').mockResolvedValue({ data: { [symbol]: daily } })
+  vi.spyOn(api, 'klineMinuteBatch').mockResolvedValue({ data: {} })
+  const prices = vi.spyOn(api, 'watchlistEnriched').mockImplementation(async () => ({
+    as_of: currentQuote.date, elapsed_ms: 0, rows: [{ symbol, asset_type: 'stock', ...currentQuote }],
+  }))
+  function WatchlistWithSync() {
+    useQuoteStream(false, { 'watchlist-enriched': false })
+    return <Watchlist />
+  }
+  await act(async () => root.render(<MemoryRouter><QueryClientProvider client={client}><WatchlistWithSync /></QueryClientProvider></MemoryRouter>))
+  await settle()
+  expect(host.querySelector('tbody')?.textContent).toContain('10.25')
+  expect(prices).toHaveBeenCalledTimes(1)
+  if (hidden) {
+    visibility.mockReturnValue('hidden')
+    await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+  }
+  currentQuote = { ...currentQuote, date: '2026-11-05', close: 10.75 }
+  await act(async () => stream.dispatchEvent(new MessageEvent('data_updated', {
+    data: JSON.stringify({ kinds: ['daily'], versions: { daily: 'server:2', minute: 'server:1' } }),
+  })))
+  await settle()
+  if (hidden) {
+    expect(host.querySelector('tbody')?.textContent).toContain('10.25')
+    expect(prices).toHaveBeenCalledTimes(1)
+    visibility.mockReturnValue('visible')
+    await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+    await settle()
+  }
+  expect(host.querySelector('tbody')?.textContent).toContain('10.75')
+  expect(prices).toHaveBeenCalledTimes(2)
 })
 
 async function settle() {

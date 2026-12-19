@@ -214,6 +214,105 @@ def test_net_pnl_realized_after_clear():
     assert lots_domain.net_pnl({**lot, "qty": 0, "fee_records": []}, 105) is None
 
 
+def test_buy_price_updates_cost_without_rounding_or_capitalizing_fees():
+    records = [{"kind": "buy", "qty": 1, "price": 70, "amount": 2}]
+    lot = _lot(qty=2, cost_price=69, fee_records=records)
+    assert lots_domain.net_pnl(lot, 70) == pytest.approx(0, abs=1e-10)
+    price, reminder = lots_domain.lot_to_rules(lot)
+    assert [item["value"] for item in price["conditions"]] == [76.2667, 65.8667]
+    assert "3股" in price["message"] and "3股" in reminder["message"]
+    records.extend([
+        {"kind": "buy", "qty": 2, "price": 67, "amount": 2},
+        {"kind": "sell", "qty": 2, "price": 75, "amount": 2},
+    ])
+    assert lots_domain.pnl_breakdown(lot, 70) == pytest.approx({
+        "unrealized": 4.8, "realized": 13.2, "fees": 6, "total": 12,
+    })
+    assert lot["cost_price"] == 69 and lot["qty"] == 2
+
+
+def test_moving_cost_uses_sale_time_cost_and_restarts_after_clear():
+    records = [
+        {"kind": "buy", "qty": 1, "price": 60, "date": "2026-08-04"},
+        {"kind": "buy", "qty": 1, "price": 71, "date": "2026-08-03"},
+        {"kind": "sell", "qty": 1, "price": 80, "date": "2026-08-03"},
+    ]
+    lot = _lot(qty=1, cost_price=69, fee_records=records)
+    assert lots_domain.pnl_breakdown(lot, 70) == {
+        "unrealized": 10, "realized": 10, "fees": 0, "total": 20,
+    }
+    records[2]["qty"] = 2
+    assert lots_domain.pnl_breakdown(lot, 70) == {
+        "unrealized": 10, "realized": 20, "fees": 0, "total": 30,
+    }
+    assert records[0]["price"] == 60
+
+
+def test_unpriced_buy_and_fee_only_record_do_not_change_average_cost():
+    lot = _lot(qty=1, cost_price=69, fee_records=[
+        {"kind": "buy", "qty": 1, "price": 71, "amount": 2},
+        {"kind": "buy", "qty": 1, "price": None, "amount": 2},
+        {"kind": "buy", "qty": 0, "price": 1, "amount": 2},
+        {"kind": "sell", "qty": 1, "price": None, "amount": 2},
+    ])
+    assert lots_domain.pnl_breakdown(lot, 74) == {
+        "unrealized": 8, "realized": 4, "fees": 8, "total": 4,
+    }
+
+
+def test_sell_cannot_use_later_purchase(tmp_path):
+    lot = _lot(qty=1, fee_records=[
+        {"kind": "buy", "qty": 5, "price": 71, "date": "2026-08-04"},
+        {"kind": "sell", "qty": 2, "price": 80, "date": "2026-08-03"},
+    ])
+    with pytest.raises(HTTPException, match="不能超过持仓数量") as error:
+        lots_api.upsert_lot(lots_api.LotModel(**lot), _make_request(tmp_path, _EngineStub()))
+    assert error.value.status_code == 400
+    assert not _lot_path(tmp_path, lot["id"]).exists()
+
+
+def test_save_replays_trades_preserves_fixed_levels_and_original_cost(tmp_path, monkeypatch):
+    request = _make_request(tmp_path, _EngineStub())
+    _patch_channels(monkeypatch)
+    monkeypatch.setattr(lots_api, "_reload_engine", lambda request: None)
+    lot = _lot(symbol="AAPL.US", qty=1, cost_price=100, stop_mode="price", fee_records=[
+        {"kind": "buy", "qty": 1, "price": 80, "amount": 2},
+    ])
+    lots_api.upsert_lot(lots_api.LotModel(**lot), request)
+    saved = lots_api.list_lots(request)["lots"][0]
+    assert saved["cost_price"] == 100 and saved["qty"] == 1
+    assert saved["stop_price"] == 95
+    assert saved["stop_pct"] == pytest.approx(-5.555556)
+    price = monitor_rules.load_one(tmp_path, "lot_test1_p")
+    assert [item["value"] for item in price["conditions"]] == [99, 95]
+    assert "锁盈" in price["message"]
+    saved.update(target_mode="price", target_price=101.1234, stop_mode="pct", stop_pct=10)
+    saved["fee_records"][0]["price"] = 120
+    lots_api.upsert_lot(lots_api.LotModel(**saved), request)
+    saved = lots_api.list_lots(request)["lots"][0]
+    assert saved["target_price"] == 101.1234
+    assert saved["target_pct"] == pytest.approx(-8.069636)
+    price = monitor_rules.load_one(tmp_path, "lot_test1_p")
+    assert [item["value"] for item in price["conditions"]] == [101.1234, 99]
+    saved["fee_records"] = []
+    lots_api.upsert_lot(lots_api.LotModel(**saved), request)
+    price = monitor_rules.load_one(tmp_path, "lot_test1_p")
+    assert [item["value"] for item in price["conditions"]] == [101.1234, 90]
+
+
+def test_fixed_level_remains_enabled_when_moving_average_equals_trigger(tmp_path, monkeypatch):
+    request = _make_request(tmp_path, _EngineStub())
+    _patch_channels(monkeypatch)
+    monkeypatch.setattr(lots_api, "_reload_engine", lambda request: None)
+    lot = _lot(qty=1, cost_price=100, stop_mode="price", target_pct=0, remind_date=None,
+               fee_records=[{"kind": "buy", "qty": 1, "price": 90}])
+    saved = lots_api.upsert_lot(lots_api.LotModel(**lot), request)["lot"]
+    assert saved["stop_price"] == 95 and saved["stop_pct"] == 0
+    lots_api.upsert_lot(lots_api.LotModel(**saved), request)
+    price = monitor_rules.load_one(tmp_path, "lot_test1_p")
+    assert price["conditions"] == [{"field": "close", "op": "<=", "value": 95}]
+
+
 def test_validate_lot_rejects_oversell():
     """卖出股数合计不能超过 初始数量 + 累计买入。"""
     lot = {**_lot(), "qty": 3, "fee_records": [

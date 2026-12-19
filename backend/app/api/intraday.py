@@ -219,7 +219,13 @@ async def quote_stream(request: Request):
                         "data": json.dumps({"data_changed": data["daily_integrity_updated"]}),
                     }
                 if data.get("data_updated"):
-                    yield {"event": "data_updated", "data": json.dumps({"versions": qs.data_versions()})}
+                    yield {
+                        "event": "data_updated",
+                        "data": json.dumps({
+                            "versions": qs.data_versions(),
+                            "kinds": data["data_updated"],
+                        }),
+                    }
                 if data["strategy_results_updated"]:
                     yield {
                         "event": "strategy_results_updated",

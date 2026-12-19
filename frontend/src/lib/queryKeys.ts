@@ -7,10 +7,12 @@
 
 // ===== Query Key 工厂 =====
 
+const lotsKlinePrefix = ['lots-kline'] as const
+
 /** 日K修正后的直接消费查询; SSE 与数据页共用, 不扩散到分钟和财务数据。 */
 export const DAILY_DATA_QUERY_PREFIXES = new Set([
   'screener-cached', 'screener-kline-batch', 'market-snapshot', 'overview-market',
-  'index-quotes', 'index-daily', 'watchlist-enriched', 'kline-batch', 'kline', 'kline-latest', 'stock-levels',
+  'index-quotes', 'index-daily', 'watchlist-enriched', lotsKlinePrefix[0], 'kline-batch', 'kline', 'kline-latest', 'stock-levels',
   'regime-history', 'regime-latest', 'regime-states', 'regime-coverage', 'regime-phases', 'regime-mainline',
   'market-data-status', 'market-index-list', 'abnormal-intraday',
 ])
@@ -192,7 +194,8 @@ export const QK = {
   monitorRules:         (market = 'cn') => market === 'cn' ? ['monitor-rules'] as const : ['monitor-rules', market] as const,
   monitorRuleOptions:   (market = 'cn') => market === 'cn' ? ['monitor-rule-options'] as const : ['monitor-rule-options', market] as const,
   lots:                 ['lots'] as const,
-  lotsKline:            (symbols: string) => ['lots-kline', symbols] as const,
+  lotsKlinePrefix,
+  lotsKline:            (symbols: string) => [...lotsKlinePrefix, symbols] as const,
 
   // 模拟盘 (多账户: 键按账户隔离; paperAll 作账户无关失效前缀)
   paperAll:             ['paper'] as const,
