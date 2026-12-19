@@ -93,6 +93,7 @@ def test_full_market_sync_cannot_publish_a_single_returned_stock(tmp_path, monke
     publish = Mock()
     repo = SimpleNamespace(
         store=SimpleNamespace(data_dir=tmp_path), refresh_cache=Mock(),
+        latest_enriched_date_market=lambda market: None,
         get_instruments_asset=lambda *args: pl.DataFrame({"symbol": SYMBOLS}),
         append_daily=Mock(), append_enriched=publish,
     )
@@ -117,11 +118,16 @@ def test_partial_multi_stock_sync_reports_coverage_without_claiming_full_market(
     monkeypatch.setattr(market_sync, "_select_storage_cols", lambda frame: frame)
     repo = SimpleNamespace(
         store=SimpleNamespace(data_dir=tmp_path), refresh_cache=Mock(),
+        latest_enriched_date_market=lambda market: None,
         get_instruments_asset=lambda *args: pl.DataFrame({"symbol": SYMBOLS}),
         append_daily=Mock(), append_enriched=Mock(),
     )
     progress = Mock()
+    sync_indices = Mock()
+    monkeypatch.setattr(market_sync.index_sync_market, "sync_market_indices", sync_indices)
     result = market_sync.run_market_sync("hk", repo, object(), on_progress=progress)
+    sync_indices.assert_not_called()
+    assert "index_daily_rows" not in result
     assert result["received_symbols"] == 2
     assert result["missing_symbols"] == 2
     assert any("2/4" in warning for warning in result["warnings"])

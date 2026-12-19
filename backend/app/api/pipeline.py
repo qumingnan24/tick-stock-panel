@@ -136,8 +136,12 @@ async def run_market_now(request: Request, market: str) -> dict:
     from app.services import preferences
     from app.services.market_sync import run_market_sync
 
+    scope = preferences.get_market_pipeline_pull_types(market)
+    if not any(scope.values()):
+        raise HTTPException(400, "请在数据范围中选择股票或指数")
     try:
-        require_provider_market(preferences.get_market_data_provider("daily", market), "daily", market)
+        if scope["stock"]:
+            require_provider_market(preferences.get_market_data_provider("daily", market), "daily", market)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -145,7 +149,7 @@ async def run_market_now(request: Request, market: str) -> dict:
         request.app.state.repo,
         getattr(request.app.state, "quote_service", None),
         lambda progress: lambda: run_market_sync(
-            market, request.app.state.repo, request.app.state.capabilities, on_progress=progress,
+            market, request.app.state.repo, request.app.state.capabilities, on_progress=progress, scope=scope,
         ),
     )
 

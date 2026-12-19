@@ -58,3 +58,46 @@ def test_set_pipeline_pull_types_independent_switches():
         "pipeline_pull_etf": True,
         "pipeline_pull_index": False,
     }
+
+
+def test_foreign_scope_api_is_market_specific_and_rejects_unsupported_scopes(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.api import settings as settings_api
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    app = FastAPI()
+    app.include_router(settings_api.router)
+    app.dependency_overrides[settings_api.require_management] = lambda: None
+    client = TestClient(app)
+    endpoint = "/api/settings/preferences/market-pipeline-pull-types"
+    domestic = preferences.set_pipeline_pull_types({"pipeline_pull_etf": True, "pipeline_pull_index": False})
+    default = {"stock": True, "index": False}
+    assert client.get("/api/settings/preferences").json()["market_pipeline_pull_types"] == {
+        "hk": default, "us": default,
+    }
+    for body in [
+        {"market": "cn", **default}, {"market": "us", **default, "etf": True},
+        {"market": "us", "stock": False, "index": False},
+    ]:
+        assert client.put(endpoint, json=body).status_code in (400, 422)
+    assert client.put(endpoint, json={"market": "us", "stock": False, "index": True}).status_code == 200
+    assert client.put(endpoint, json={"market": "hk", "stock": True, "index": True}).status_code == 200
+    preferences._invalidate_cache()
+    assert client.get("/api/settings/preferences").json()["market_pipeline_pull_types"] == {
+        "us": {"stock": False, "index": True}, "hk": {"stock": True, "index": True},
+    }
+    assert preferences.get_pipeline_pull_types() == domestic
+
+
+def test_changing_next_sync_scope_does_not_invalidate_active_provider(tmp_path, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    before = preferences.data_source_stamp()
+    preferences.set_market_pipeline_pull_types("hk", stock=False, index=True)
+    assert preferences.data_source_stamp() == before
+    preferences.save({"market_data_providers": {"us": {"daily_data_provider": "other"}}})
+    assert preferences.data_source_stamp() != before

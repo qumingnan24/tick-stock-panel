@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useQuery, useMutation, useQueryClient, useIsMutating } from '@tanstack/react-query'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
   Database,
@@ -337,10 +337,16 @@ export function Data() {
   const isLoading = status.isLoading
   const isRunning = job.data?.status === 'running' || job.data?.status === 'pending'
   const isStarting = startSync.isPending
-  const marketSyncBlocked = market !== 'cn' && (
-    marketMatrix.isFetching
-    || !marketMatrix.data?.capabilities.find(route => route.id === 'daily')?.usable
-  )
+  const scopeSaving = useIsMutating({ mutationKey: QK.marketPipelineScope(market) }) > 0
+  const scope = market !== 'cn' ? prefs.data?.market_pipeline_pull_types?.[market] : undefined
+  const scopeSummary = scope ? [scope.stock && '股票', scope.index && '指数'].filter(Boolean).join('、') : ''
+  const marketSyncBlock = market === 'cn' ? undefined
+    : scopeSaving ? '正在保存数据范围'
+    : !prefs.data ? '请先加载当前市场的数据范围'
+    : scope && !scopeSummary ? '请在数据范围中选择股票或指数'
+    : scope?.stock !== false && (marketMatrix.isFetching || !marketMatrix.data?.capabilities.find(route => route.id === 'daily')?.usable)
+      ? '请先配置可用的当前市场日K来源'
+      : undefined
   // 契约 (与 Dashboard/回测页的 stats_pending 同族): busy 降级 (预热/同步/
   // 修复期间) 统计为 null = 未知 → 按有数据对待, 不误禁"修复数据"; 非 busy
   // 的 null = 表确为空 (后端空表返回 null 而非 rows:0) → 显示首装引导。
@@ -623,13 +629,13 @@ export function Data() {
       <div ref={topRef} />
       <PageHeader
         title="数据"
-        subtitle={market === 'cn' ? '本地数据画像 · 同步状态 · 历史记录' : `${label}同步 · 下方数据画像为A股统计`}
+        subtitle={market === 'cn' ? '本地数据画像 · 同步状态 · 历史记录' : `${label}同步${scopeSummary ? '：' + scopeSummary : ''} · 下方数据画像为A股统计`}
         right={
           <div className="flex items-center gap-3">
             <button
               onClick={() => market === 'cn' ? adjGate.guard(() => startSync.mutate()) : startSync.mutate()}
-              disabled={isStarting || marketSyncBlocked}
-              title={marketSyncBlocked ? '请先配置可用的当前市场日K来源' : undefined}
+              disabled={isStarting || !!marketSyncBlock}
+              title={marketSyncBlock}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-btn bg-gradient-to-r from-accent/25 to-accent/10 border border-accent/30 text-accent text-xs font-medium hover:from-accent/35 hover:to-accent/20 disabled:opacity-40 transition-all duration-150 ${
                 !hasData && !isLoading && !isStarting && !isRunning ? 'animate-breath-sync' : ''
               }`}
@@ -1128,8 +1134,8 @@ export function Data() {
 
       <AnimatePresence>
         {openSettings === 'pipeline-scope' && (
-          <SettingsModal title="盘后管道 · 拉取内容" onClose={() => setOpenSettings(null)}>
-            <PipelineScopeConfig />
+          <SettingsModal title={market === 'cn' ? '盘后管道 · 拉取内容' : `${label}同步 · 数据范围`} onClose={() => setOpenSettings(null)}>
+            <PipelineScopeConfig key={market} />
           </SettingsModal>
         )}
       </AnimatePresence>

@@ -41,10 +41,11 @@ export function HistoryRow({ job, onClick }: { job: any; onClick: () => void }) 
           const parts: string[] = []
           if (r.market === 'hk' || r.market === 'us') parts.push(r.market === 'hk' ? '港股' : '美股')
           if (r.received_symbols != null && r.universe != null) parts.push(`覆盖 ${r.received_symbols}/${r.universe}只`)
-          if (r.missing_symbols > 0) parts.push('部分完成')
+          if (r.missing_symbols > 0 || (r.market && r.index_daily_rows === 0)) parts.push('部分完成')
           if (r.warnings?.length) parts.push(`${r.warnings.length}条警告`)
           if (r.daily_rows != null) parts.push(`原价日K ${r.daily_rows}行`)
           if (r.enriched_rows != null) parts.push(`指标日K ${r.enriched_rows}行`)
+          if (r.market && r.index_daily_rows != null) parts.push(`指数日K ${r.index_daily_rows}行`)
           if (r.daily_days != null) parts.push(`日K ${r.daily_days}日`)
           // 独立除权因子同步任务 (无日K字段): 摘要以除权因子开头便于区分
           if (r.adj_factor_symbols != null && r.daily_days == null) parts.push(`除权因子 ${r.adj_factor_symbols}只`)

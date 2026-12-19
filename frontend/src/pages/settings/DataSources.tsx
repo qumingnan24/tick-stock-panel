@@ -159,11 +159,14 @@ function CapabilityCard({ cap, pendingKey, onSelect }: {
   pendingKey: string | null
   onSelect: (field: ProviderField, provider: string) => void
 }) {
+  const { market, label } = useMarket()
   const Icon = CAP_ICON[cap.id] ?? Database
+  const readOnly = market !== 'cn' && cap.field == null
+  const showLockedTickFlow = market !== 'cn' && !cap.tf_available && !cap.pending.some(source => source.name === 'tickflow')
   const busy = (provider: string) => pendingKey === `${cap.field}:${provider}`
   // 能力中立判定: usable=False 即当前路由的源供不了 (TickFlow 档位不足或插件未就绪同待遇)
   const unmet = !cap.usable
-  const chipsEmpty = cap.candidates.length === 0 && cap.pending.length === 0
+  const chipsEmpty = cap.candidates.length === 0 && cap.pending.length === 0 && !showLockedTickFlow
   return (
     <div className="rounded-lg border border-border/50 bg-elevated/20 px-3 py-2.5 flex flex-col transition-colors hover:border-border">
       <div className="flex items-center gap-1.5">
@@ -177,7 +180,9 @@ function CapabilityCard({ cap, pendingKey, onSelect }: {
       {/* 当前生效提供方 */}
       <div className="mt-2 flex items-center gap-1.5 min-w-0">
         <span className="text-[9px] font-medium uppercase tracking-wider text-muted/50 shrink-0">当前</span>
-        {unmet ? (
+        {readOnly ? (
+          <span className="text-[11px] text-muted">{label}不可单独切换</span>
+        ) : unmet ? (
           <span
             className="inline-flex items-center gap-1 text-[11px] font-medium text-warning truncate"
             title={`「${cap.label}」当前路由的源无法提供该能力 — 可切换下方可用源, 或在数据源区接入其他源`}
@@ -195,17 +200,19 @@ function CapabilityCard({ cap, pendingKey, onSelect }: {
 
       {/* 候选标签: 点谁该能力就由谁提供 */}
       <div className="flex flex-wrap gap-1 mt-2 pt-2 border-t border-border/50 min-h-[26px] items-center">
+        {showLockedTickFlow && (
+          <span className={tagCls(false, true)} title="当前 Key 未解锁该能力">
+            <Lock className="h-2.5 w-2.5" />TickFlow · 不可用
+          </span>
+        )}
         {cap.candidates.map(c => {
           const active = cap.current === c.name
-          // field=null → 不可路由能力 (仅 TickFlow 提供): 渲染为非交互标签,
-          // 保持激活高亮但不可点击 (用 button+disabled 会被 opacity-50 冲淡成灰色)
-          const routable = cap.field != null
-          if (!routable) {
+          if (cap.field == null) {
             return (
               <span
                 key={c.name}
-                title={`「${cap.label}」仅 ${c.display} 提供 (不可路由)`}
-                className={tagCls(active, false, false)}
+                title={`「${cap.label}」在${label}不可单独切换来源`}
+                className={tagCls(active, readOnly, false)}
               >
                 {c.display}
               </span>
@@ -233,7 +240,7 @@ function CapabilityCard({ cap, pendingKey, onSelect }: {
             className={tagCls(false, true)}
           >
             <AlertCircle className="h-2.5 w-2.5" />
-            {c.display}
+            {c.display}{market !== 'cn' && ' · 不可用'}
           </span>
         ))}
         {chipsEmpty && (
@@ -317,7 +324,7 @@ function CapabilityRoutingSection({ matrix, updateMarket, saving }: {
   })
 
   const list = matrix.data?.capabilities ?? []
-  const anyCustom = list.some(c => c.current !== c.default)
+  const anyCustom = list.some(route => route.field != null && route.current !== route.default)
   const reset = () => {
     if (!updateMarket) return resetMut.mutate()
     updateMarket(Object.fromEntries(list.flatMap(route =>
@@ -345,7 +352,7 @@ function CapabilityRoutingSection({ matrix, updateMarket, saving }: {
         )}
       </div>
       <p className="text-[11px] text-muted mb-4">
-        点击标签切换{label}对应的数据源，不影响其他市场。灰色标签表示当前不可用。
+        点击标签切换{label}对应的数据源，不影响其他市场。{updateMarket ? '灰色标签表示当前不可用或不可单独切换。' : '灰色标签表示当前不可用。'}
       </p>
 
       {matrix.isError ? (
@@ -549,20 +556,39 @@ export function PluginKeyConfig({ plugin }: { plugin: PluginDataSourceItem }) {
   )
 }
 
-/** 能力芯片: 三态 — 服务中(高亮+勾) / 已适配(灰) / 档位锁定(锁, 仅 TickFlow)。
- *  paid (插件 billing="points"): 每个芯片尾标注「积分」角标 — 该能力按积分计费。 */
-function CapabilityChips({ caps, servingSet, isTickFlow, paid = false }: {
+function marketRestriction(cap: CapabilityRoute, provider: string, market: string) {
+  if (market === 'cn') return null
+  if (!cap.candidates.some(source => source.name === provider)) {
+    const pending = cap.pending.find(source => source.name === provider)
+    const reason = provider === 'tickflow' && !cap.tf_available
+      ? '当前 Key 未解锁该能力'
+      : pending?.note || pending?.status || '当前市场不可用'
+    return { label: '不可用', reason }
+  }
+  if (cap.field == null) return { label: '不可切换', reason: '当前市场不支持单独切换此能力的数据源，不代表 Key 未授权' }
+  return null
+}
+
+function CapabilityChips({ caps, servingSet, provider, paid = false }: {
   caps: CapabilityRoute[]
   servingSet: Set<string>
-  isTickFlow: boolean
+  provider: string
   paid?: boolean
 }) {
+  const { market } = useMarket()
   if (caps.length === 0) return <span className="text-[10px] text-muted/40">未声明能力</span>
   return (
     <div className="flex flex-wrap gap-1">
       {caps.map(cap => {
+        const restriction = marketRestriction(cap, provider, market)
+        const label = DATASET_LABEL[cap.id] || cap.label
+        if (restriction) return (
+          <span key={cap.id} title={restriction.reason} className="inline-flex items-center gap-0.5 rounded bg-elevated/60 px-1.5 py-0.5 text-[10px] leading-none text-muted">
+            <Lock className="h-2.5 w-2.5" />{label} · {restriction.label}
+          </span>
+        )
         const servingNow = servingSet.has(cap.id)
-        const locked = isTickFlow && !cap.tf_available
+        const locked = provider === 'tickflow' && !cap.tf_available
         const cls = servingNow
           ? 'bg-accent/15 text-accent'
           : locked
@@ -582,7 +608,7 @@ function CapabilityChips({ caps, servingSet, isTickFlow, paid = false }: {
             {servingNow
               ? <Check className="h-2.5 w-2.5" />
               : locked ? <Lock className="h-2.5 w-2.5" /> : null}
-            {DATASET_LABEL[cap.id] || cap.id}
+            {label}
             {paid && (
               <span className="ml-0.5 rounded bg-warning/15 px-1 py-px text-[9px] font-medium leading-none text-warning">积分</span>
             )}
@@ -597,7 +623,7 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
   const qc = useQueryClient()
   const { market, label } = useMarket()
   const sources = useQuery({ queryKey: QK.dataSources, queryFn: api.dataSources })
-  const matrix = useCapabilityMatrix(market)
+  const matrix = useCapabilityMatrix(market, { includeReadOnly: true })
   const marketMutation = useUpdateMarketDataProviders()
   const updateMarket = market === 'cn' ? undefined : (providers: Record<string, string>) => {
     if (!Object.keys(providers).length) return toast(`该数据源没有可用于${label}的能力`, 'error')
@@ -628,9 +654,10 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
 
   const selectedCustom = customList.find(s => s.name === selected)
 
-  const servingSetOf = (name: string) => new Set(matrixCaps
+  const routable = matrixCaps.filter(route => market === 'cn' || route.field != null)
+  const servingSetOf = (name: string) => new Set(routable
     .filter(route => route.usable && route.effective === name).map(route => route.id))
-  const supportedRoutes = (name: string) => matrixCaps.filter(route =>
+  const supportedRoutes = (name: string) => routable.filter(route =>
     route.candidates.some(candidate => candidate.name === name),
   )
 
@@ -781,11 +808,12 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
             const uninstalling = uninstallMut.isPending && uninstallMut.variables === item.name
             const declared = new Set(item.datasets)
             // TickFlow 展示注册表全量能力 (含档位锁定态); 其余源按声明过滤
-            const chipCaps = isTf ? matrixCaps : market === 'cn'
-              ? matrixCaps.filter(c => declared.has(c.id)) : supportedRoutes(item.name)
+            const chipCaps = isTf ? matrixCaps : matrixCaps.filter(cap => declared.has(cap.id))
             return (
               <div
                 key={item.name}
+                role="group"
+                aria-label={`${item.display_name} 数据源`}
                 onClick={() => {
                   // 外部插件始终可打开管理详情；内置插件沿用 Key 配置入口。
                   if (pluginUnavailable && !plugin?.api_key_env && plugin?.origin !== 'external') return
@@ -823,9 +851,7 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
 
                 {/* 能力芯片: 服务中 / 已适配 / 档位锁定 / 积分计费角标 */}
                 <div className="mt-2">
-                  {market !== 'cn' && !chipCaps.length
-                    ? <span className="text-[10px] text-muted">{pluginUnavailable ? '未就绪' : `暂不支持${label}`}</span>
-                    : <CapabilityChips caps={chipCaps} servingSet={servingSet} isTickFlow={isTf} paid={plugin?.billing === 'points'} />}
+                  <CapabilityChips caps={chipCaps} servingSet={servingSet} provider={item.name} paid={plugin?.billing === 'points'} />
                 </div>
 
                 {/* 底部: 状态提示 + 操作 */}
@@ -918,9 +944,11 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
         )}
 
         <div className="mt-3 flex items-center gap-3 text-[10px] text-muted/50 flex-wrap">
-          <span>芯片: 高亮=服务中 · 灰=已适配 · <Lock className="inline h-2.5 w-2.5" />=需更高档位</span>
+          {market === 'cn'
+            ? <span>芯片: 高亮=服务中 · 灰=已适配 · <Lock className="inline h-2.5 w-2.5" />=需更高档位</span>
+            : <span>高亮表示服务中。灰色锁标示不可用或不可切换，悬停查看原因。</span>}
           <span className="text-muted/30">·</span>
-          <span>单击卡片查看介绍与配置, 点「套用」让该源接管其适配的全部能力</span>
+          <span>单击卡片查看介绍与配置，点「套用」仅切换当前市场可选的能力。</span>
         </div>
 
       </section>
@@ -1021,8 +1049,7 @@ function PluginDetail({ plugin, isActive, matrixCaps, servingSet, refresh }: {
   servingSet: Set<string>
 }) {
   const { market } = useMarket()
-  const declared = new Set(market === 'cn' ? plugin.datasets : matrixCaps
-    .filter(route => route.candidates.some(candidate => candidate.name === plugin.name)).map(route => route.id))
+  const declared = new Set(plugin.datasets)
   return (
     <section className="rounded-card border border-border bg-surface p-6">
       {/* 介绍 */}
@@ -1046,7 +1073,7 @@ function PluginDetail({ plugin, isActive, matrixCaps, servingSet, refresh }: {
             <CapabilityChips
               caps={matrixCaps.filter(c => declared.has(c.id))}
               servingSet={servingSet}
-              isTickFlow={false}
+              provider={plugin.name}
               paid={plugin.billing === 'points'}
             />
           </div>
@@ -1080,17 +1107,20 @@ function PluginDetail({ plugin, isActive, matrixCaps, servingSet, refresh }: {
               const Icon = CAP_ICON[cap.id] ?? Database
               const serving = servingSet.has(cap.id)
               const declaredCap = declared.has(cap.id)
+              const restriction = declaredCap && marketRestriction(cap, plugin.name, market)
               return (
                 <div key={cap.id} className="flex items-center gap-2.5 px-3 py-1.5">
                   <Icon className="h-3.5 w-3.5 text-secondary shrink-0" />
                   <div className="flex-1 min-w-0 truncate">
                     <span className="text-xs text-foreground">{cap.label}</span>
-                    {plugin.billing === 'points' && declaredCap && (
+                    {plugin.billing === 'points' && declaredCap && !restriction && (
                       <span className="ml-1.5 rounded bg-warning/15 px-1 py-px text-[9px] font-medium leading-none text-warning">积分</span>
                     )}
                     <span className="ml-1.5 text-[10px] text-muted/60">{cap.desc}</span>
                   </div>
-                  {serving ? (
+                  {restriction ? (
+                    <span title={restriction.reason} className="shrink-0 rounded bg-elevated px-1.5 py-0.5 text-[10px] text-muted">{restriction.label}</span>
+                  ) : serving ? (
                     <span className="w-[56px] text-right text-[10px] text-bear inline-flex items-center justify-end gap-0.5 shrink-0">
                       <Check className="h-2.5 w-2.5" />服务中
                     </span>
@@ -1114,6 +1144,7 @@ function PluginDetail({ plugin, isActive, matrixCaps, servingSet, refresh }: {
 /** TickFlow 详情: 介绍 + 能力档位表 + Key/可用功能左右两栏。
  *  检测档位集群 (档位徽章 + ? 说明 + 重新检测 + 可用功能悬停) 挂在 API Key 标题行右侧。 */
 function TickFlowDetail({ active, matrix }: { active: boolean; matrix?: CapabilityMatrix }) {
+  const { market } = useMarket()
   const caps = matrix?.capabilities ?? []
   const tier = matrix?.tickflow_tier
   const { data: tfCaps } = useCapabilities()
@@ -1197,8 +1228,9 @@ function TickFlowDetail({ active, matrix }: { active: boolean; matrix?: Capabili
             )}
           </div>
           <p className="text-xs text-secondary mt-1.5 leading-relaxed">
-            默认数据源,每个能力所需订阅档位见下表 — 当前档位未解锁的能力不会出现在上方「能力路由」的选项里。
-            未单独设置的能力默认由 TickFlow 提供;也可在数据源区接入插件替换任意能力。
+            {market === 'cn'
+              ? '默认数据源，每个能力所需订阅档位见下表。未单独设置的能力默认由 TickFlow 提供。'
+              : '下表列出 Key 的档位要求和当前市场的配置限制。不可切换表示不支持单独选择来源，不代表 Key 没有权限。'}
           </p>
         </div>
       </div>
@@ -1214,6 +1246,7 @@ function TickFlowDetail({ active, matrix }: { active: boolean; matrix?: Capabili
             <div className="rounded-lg border border-border/60 bg-elevated/20 divide-y divide-border/50">
               {caps.map(cap => {
                 const Icon = CAP_ICON[cap.id] ?? Database
+                const restriction = marketRestriction(cap, 'tickflow', market)
                 return (
                   <div key={cap.id} className="flex items-center gap-2.5 px-3 py-1.5">
                     <Icon className="h-3.5 w-3.5 text-secondary shrink-0" />
@@ -1222,7 +1255,9 @@ function TickFlowDetail({ active, matrix }: { active: boolean; matrix?: Capabili
                       <span className="ml-1.5 text-[10px] text-muted/60">{cap.desc}</span>
                     </div>
                     <TierReqChip tier={cap.tf_tier} currentLabel={tier} />
-                    {cap.tf_available ? (
+                    {restriction ? (
+                      <span title={restriction.reason} className="shrink-0 rounded bg-elevated px-1.5 py-0.5 text-[10px] text-muted">{restriction.label}</span>
+                    ) : cap.tf_available ? (
                       <span className="w-[52px] text-right text-[10px] text-bear inline-flex items-center justify-end gap-0.5 shrink-0">
                         <Check className="h-2.5 w-2.5" />可用
                       </span>

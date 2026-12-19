@@ -1936,8 +1936,11 @@ class KlineRepository:
         fingerprints = tuple((file, Path(file).stat().st_mtime_ns, Path(file).stat().st_size) for file in paths)
         instrument_path = self.store.data_dir / "instruments" / "instruments.parquet"
         instrument_version = instrument_path.stat().st_mtime_ns if instrument_path.exists() else None
+        shares_path = self.store.data_dir / "financials" / "shares" / "part.parquet"
+        shares_version = shares_path.stat().st_mtime_ns if shares_path.exists() else None
         key = (market, start, end, tuple(sorted(symbols)) if symbols is not None else None,
-               tuple(sorted(columns)) if columns is not None else None, generation, fingerprints, instrument_version)
+               tuple(sorted(columns)) if columns is not None else None, generation, fingerprints,
+               instrument_version, shares_version)
 
         def compute():
             lazy = scan_enriched_parquet(paths).filter(pl.col("date") <= end)
@@ -1953,7 +1956,11 @@ class KlineRepository:
                 frame = frame.join(instruments.select(instrument_columns), on="symbol", how="left")
             universe = frame["symbol"].unique().sort().to_list()
             results = [
-                (compute_all(frame.filter(pl.col("symbol").is_in(universe[offset:offset + 500])), market=market)
+                (compute_all(
+                    frame.filter(pl.col("symbol").is_in(universe[offset:offset + 500])),
+                    historical_shares=self.get_historical_shares(),
+                    market=market,
+                )
                  if columns is None else compute_indicators(
                      frame.filter(pl.col("symbol").is_in(universe[offset:offset + 500])), needed=set(columns),
                  ).select(columns))

@@ -670,6 +670,9 @@ def get_preferences() -> dict:
         "pipeline_pull_a_share": preferences.get_pipeline_pull_a_share(),
         "pipeline_pull_etf": preferences.get_pipeline_pull_etf(),
         "pipeline_pull_index": preferences.get_pipeline_pull_index(),
+        "market_pipeline_pull_types": {
+            market: preferences.get_market_pipeline_pull_types(market) for market in ("hk", "us")
+        },
         "pipeline_regime_enabled": preferences.get_pipeline_regime_enabled(),
         "regime_batch_days": preferences.get_regime_batch_days(),
         "regime_warmup_days": preferences.get_regime_warmup_days(),
@@ -1468,6 +1471,23 @@ def update_pipeline_pull_types(req: PipelinePullTypesIn) -> dict:
     from app.services import preferences
     cfg = req.model_dump(exclude_none=True)
     return preferences.set_pipeline_pull_types(cfg)
+
+
+class MarketPipelinePullTypesIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    market: Literal["hk", "us"]
+    stock: bool
+    index: bool
+
+
+@router.put("/preferences/market-pipeline-pull-types", dependencies=_MANAGE)
+def update_market_pipeline_pull_types(req: MarketPipelinePullTypesIn) -> dict:
+    from app.services import preferences
+
+    try:
+        return preferences.set_market_pipeline_pull_types(req.market, stock=req.stock, index=req.index)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 class PipelineRegimeEnabledIn(BaseModel):

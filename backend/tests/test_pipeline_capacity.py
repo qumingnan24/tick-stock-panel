@@ -274,6 +274,89 @@ def test_manual_pipeline_holds_capacity_through_refresh_off_event_loop(capacity,
     assert limiter.in_use == 0
 
 
+@pytest.mark.parametrize("fail", [False, True])
+def test_market_sync_notifies_daily_data_update_only_after_success(capacity, monkeypatch, tmp_path, fail):
+    from contextlib import contextmanager
+
+    from app.api import pipeline
+    from app.services import market_sync
+
+    store, _ = capacity
+    notified = []
+
+    @contextmanager
+    def paused():
+        yield
+
+    quote_service = SimpleNamespace(
+        paused=paused,
+        notify_data_updated=notified.append,
+    )
+    monkeypatch.setattr(pipeline, "job_store", store)
+    monkeypatch.setattr(preferences, "get_market_data_provider", lambda *_args: "tickflow")
+    monkeypatch.setattr(
+        "app.data_providers.capabilities.require_provider_market",
+        lambda *_args: None,
+    )
+    def run_market_sync(*_args, **_kwargs):
+        if fail:
+            raise ValueError("sync failed")
+        return {"daily_rows": 1}
+
+    monkeypatch.setattr(market_sync, "run_market_sync", run_market_sync)
+    app = FastAPI()
+    app.include_router(pipeline.router)
+    app.state.repo = SimpleNamespace(
+        store=SimpleNamespace(data_dir=tmp_path),
+        refresh_cache=lambda: None,
+    )
+    app.state.capabilities = SimpleNamespace()
+    app.state.quote_service = quote_service
+
+    with TestClient(app) as client:
+        response = client.post("/api/pipeline/run-market?market=us")
+        assert response.status_code == 200
+        job_id = response.json()["job_id"]
+        wait_for(lambda: store.get(job_id)["status"] in {"succeeded", "failed"})
+
+    assert store.get(job_id)["status"] == ("failed" if fail else "succeeded")
+    assert notified == ([] if fail else ["daily"])
+
+
+@pytest.mark.parametrize("market", ["us", "hk"])
+def test_market_index_only_sync_skips_stock_provider_and_stock_jobs(capacity, monkeypatch, tmp_path, market):
+    from app.api import pipeline
+    from app.services import index_sync_market
+
+    store, _ = capacity
+    monkeypatch.setattr(pipeline, "job_store", store)
+    monkeypatch.setattr(preferences, "load", lambda: {
+        "market_pipeline_pull_types": {market: {"stock": False, "index": True}},
+    })
+    monkeypatch.setattr(preferences, "get_market_data_provider", lambda *_args: "fuyao")
+    calls = []
+
+    def sync_indices(selected, directory, **kwargs):
+        calls.append((selected, directory))
+        return 42
+
+    monkeypatch.setattr(index_sync_market, "sync_market_indices", sync_indices)
+    app = FastAPI()
+    app.include_router(pipeline.router)
+    app.state.repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path), refresh_cache=lambda: None)
+    app.state.capabilities = SimpleNamespace()
+    with TestClient(app) as client:
+        response = client.post(f"/api/pipeline/run-market?market={market}")
+        assert response.status_code == 200
+        job_id = response.json()["job_id"]
+        wait_for(lambda: store.get(job_id)["status"] in {"succeeded", "failed"})
+    job = store.get(job_id)
+    assert job["status"] == "succeeded", job["error"]
+    assert calls == [(market, tmp_path)]
+    assert job["result"]["index_daily_rows"] == 42
+    assert "daily_rows" not in job["result"]
+
+
 @pytest.mark.parametrize("entry", ["scheduled", "integrity"])
 def test_background_pipeline_entries_share_capacity(capacity, monkeypatch, tmp_path, entry):
     from app.jobs import daily_pipeline

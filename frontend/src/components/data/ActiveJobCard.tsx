@@ -11,6 +11,7 @@ export const STAGE_LABELS: Record<string, string> = {
   resolve_universe: '解析标的池',
   sync_instruments: '同步个股维表',
   sync_daily: '同步日 K',
+  sync_index: '同步指数日K',
   sync_adj: '同步除权因子',
   compute_enriched: '计算技术指标',
   sync_forward: '同步前复权日K',
@@ -71,7 +72,9 @@ export function ActiveJobCard({ job }: { job: PipelineJob }) {
   const meta = statusMap[job.status]
   const Icon = meta.icon
   const isDone = job.status === 'succeeded' || job.status === 'failed'
-  const partialMarketSync = job.status === 'succeeded' && (job.result?.missing_symbols ?? 0) > 0
+  const partialMarketSync = job.status === 'succeeded' && (
+    (job.result?.missing_symbols ?? 0) > 0 || (job.result?.market && job.result.index_daily_rows === 0)
+  )
   const label = partialMarketSync ? '部分完成' : meta.label
   const stageLabel = isDone ? meta.label : (STAGE_LABELS[job.stage] ?? job.stage)
 
@@ -126,6 +129,9 @@ export function ActiveJobCard({ job }: { job: PipelineJob }) {
         if (job.result.received_symbols != null && job.result.universe != null) pills.push({ label: '有效覆盖', value: `${job.result.received_symbols}/${job.result.universe}只` })
         if (job.result.daily_rows != null) pills.push({ label: '原价日K', value: `${job.result.daily_rows} 行` })
         if (job.result.enriched_rows != null) pills.push({ label: '指标日K', value: `${job.result.enriched_rows} 行` })
+        if (job.result.market && job.result.index_daily_rows != null) pills.push({ label: '指数日K', value: `${job.result.index_daily_rows} 行` })
+        if (job.result.latest_received_date) pills.push({ label: '原价截至', value: job.result.latest_received_date })
+        if (job.result.latest_published_date) pills.push({ label: '指标发布至', value: job.result.latest_published_date })
         if ((job.result.rejected_symbols ?? 0) > 0) pills.push({ label: '异常隔离', value: `${job.result.rejected_symbols}只 / ${job.result.rejected_rows ?? 0}行` })
         if (job.result.universe_size != null) pills.push({ label: '标的池', value: String(job.result.universe_size) })
         if (job.result.daily_days != null) pills.push({ label: '日 K', value: cell(null, `${job.result.daily_days} 天`) })

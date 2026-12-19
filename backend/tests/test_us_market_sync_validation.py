@@ -45,6 +45,28 @@ def sync_setup(tmp_path, monkeypatch):
     return repo, calls
 
 
+@pytest.mark.parametrize("rows", [0, 25])
+def test_stock_and_index_scope_preserves_stock_publication_and_reports_index_result(sync_setup, monkeypatch, rows):
+    from app.services import index_sync_market
+
+    repo, _ = sync_setup
+    monkeypatch.setattr(market_sync.kline_sync, "iter_daily_frames", lambda *args, **kwargs: iter([bars(SYMBOLS)]))
+    monkeypatch.setattr(index_sync_market, "sync_market_indices", lambda *args, **kwargs: rows)
+    result = market_sync.run_market_sync("us", repo, object(), scope={"stock": True, "index": True})
+    assert result["enriched_rows"] == len(SYMBOLS)
+    assert result["index_daily_rows"] == rows
+    assert any("指数" in message for message in result["warnings"]) == (rows == 0)
+
+
+def test_index_only_with_no_data_fails_instead_of_reporting_success(sync_setup, monkeypatch):
+    from app.services import index_sync_market
+
+    repo, _ = sync_setup
+    monkeypatch.setattr(index_sync_market, "sync_market_indices", lambda *args, **kwargs: 0)
+    with pytest.raises(RuntimeError, match="指数"):
+        market_sync.run_market_sync("us", repo, object(), scope={"stock": False, "index": True})
+
+
 def test_bad_us_security_does_not_block_other_valid_securities(sync_setup, monkeypatch):
     repo, forward_calls = sync_setup
     raw = bars(SYMBOLS).with_columns(
@@ -205,3 +227,18 @@ def test_forward_covering_no_security_still_fails(sync_setup, monkeypatch):
         market_sync.run_market_sync("us", repo, object())
     assert list((repo.store.data_dir / "kline_daily_us").glob("date=*/*.parquet"))
     assert not list((repo.store.data_dir / "kline_daily_enriched_us").glob("date=*/*.parquet"))
+
+
+def test_repeated_us_sync_reports_latest_trading_date_without_claiming_it_advanced(sync_setup, monkeypatch):
+    repo, _ = sync_setup
+    frame = bars(SYMBOLS)
+    monkeypatch.setattr(market_sync.kline_sync, "iter_daily_frames", lambda *args, **kwargs: iter([frame]))
+
+    first = market_sync.run_market_sync("us", repo, object())
+    second = market_sync.run_market_sync("us", repo, object())
+
+    assert first["latest_published_date"] == "2026-12-04"
+    assert first["latest_received_date"] == "2026-12-04"
+    assert second["latest_published_date"] == "2026-12-04"
+    assert any("未返回更新的交易日" in warning and "2026-12-04" in warning
+               for warning in second["warnings"])

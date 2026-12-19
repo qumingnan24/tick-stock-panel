@@ -50,6 +50,7 @@ def data_source_stamp() -> tuple:
     data.pop("chart_indicators", None)
     data.pop("stock_preview_daily_bars", None)
     data.pop("stock_info_bar_layout", None)
+    data.pop("market_pipeline_pull_types", None)
     result = [hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()]
     for name in ("secrets.json",):
         path = settings.data_dir / "user_data" / name
@@ -719,6 +720,28 @@ def set_pipeline_pull_types(cfg: dict) -> dict:
     }
     save(updates)
     return get_pipeline_pull_types()
+
+
+def get_market_pipeline_pull_types(market: str) -> dict[str, bool]:
+    if market not in ("hk", "us"):
+        raise ValueError("market 必须为 hk/us")
+    scopes = load().get("market_pipeline_pull_types")
+    scope = scopes.get(market) if isinstance(scopes, dict) else None
+    if not isinstance(scope, dict):
+        return {"stock": True, "index": False}
+    return {"stock": scope.get("stock", True) is True, "index": scope.get("index") is True}
+
+
+def set_market_pipeline_pull_types(market: str, *, stock: bool, index: bool) -> dict[str, bool]:
+    if market not in ("hk", "us") or not (stock or index):
+        raise ValueError("港美股同步至少选择股票或指数中的一项")
+    with mutation():
+        scopes = load().get("market_pipeline_pull_types")
+        if not isinstance(scopes, dict):
+            scopes = {}
+        scopes[market] = {"stock": stock, "index": index}
+        save({"market_pipeline_pull_types": scopes})
+        return scopes[market]
 
 
 def get_pipeline_index_symbols() -> str:

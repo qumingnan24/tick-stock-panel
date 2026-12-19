@@ -2571,6 +2571,11 @@ export interface ConfigBackupApplyResult {
   reload_hints: Record<string, boolean>
 }
 
+export interface MarketPipelineScope {
+  stock: boolean
+  index: boolean
+}
+
 export interface Preferences {
   /** 个股详情日 K 首屏显示根数 */
   stock_preview_daily_bars?: number
@@ -2601,6 +2606,7 @@ export interface Preferences {
   pipeline_pull_a_share: boolean
   pipeline_pull_etf: boolean
   pipeline_pull_index: boolean
+  market_pipeline_pull_types?: Partial<Record<'hk' | 'us', MarketPipelineScope>>
   pipeline_regime_enabled: boolean
   regime_batch_days: number
   regime_warmup_days: number
@@ -3329,6 +3335,11 @@ export const api = {
     }>('/api/settings/preferences/pipeline-pull-types', {
       method: 'PUT',
       body: JSON.stringify(cfg),
+    }),
+  updateMarketPipelinePullTypes: (market: 'hk' | 'us', scope: MarketPipelineScope) =>
+    request<MarketPipelineScope>('/api/settings/preferences/market-pipeline-pull-types', {
+      method: 'PUT',
+      body: JSON.stringify({ market, ...scope }),
     }),
   updatePipelineRegimeEnabled: (enabled: boolean) =>
     request<{ pipeline_regime_enabled: boolean }>('/api/settings/preferences/pipeline-regime-enabled', {
@@ -5564,6 +5575,8 @@ export interface PipelineJob {
     rejected_rows?: number
     daily_rows?: number
     enriched_rows?: number
+    latest_received_date?: string
+    latest_published_date?: string
     warnings?: string[]
     validation_issues?: { symbol: string; date: string; reason: string }[]
     integrity_report?: IntegrityReport

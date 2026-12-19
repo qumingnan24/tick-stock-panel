@@ -115,6 +115,7 @@ export const QK = {
   limitLadderMarket: (market: string, asOf?: string) => ['limit-ladder', market, asOf] as const,
   marketIndicesList: (market: string) => ['market-index-list', market] as const,
   marketDataStatus: (market: string) => ['market-data-status', market] as const,
+  marketPipelineScope: (market: string) => ['market-pipeline-scope', market] as const,
   marketIndicesQuotes: (market: string) => ['index-quotes', market] as const,
   marketIndicesDaily: (market: string, symbol: string, start: string, end: string) => ['index-daily', market, symbol, start, end] as const,
 

@@ -32,6 +32,7 @@ it('美股部分同步显示覆盖、隔离标的和警告，不只显示完成'
   const partial = job({
     market: 'us', universe: 3, received_symbols: 2, missing_symbols: 1,
     rejected_symbols: 1, rejected_rows: 1, daily_rows: 600, enriched_rows: 600,
+    latest_received_date: '2026-12-04', latest_published_date: '2026-12-03',
     warnings: ['BROKEN.US 2026-12-04 最高价异常，已隔离'],
   })
   await act(async () => root.render(<ActiveJobCard job={partial} />))
@@ -39,6 +40,8 @@ it('美股部分同步显示覆盖、隔离标的和警告，不只显示完成'
   expect(host.textContent).toContain('美股')
   expect(host.textContent).toContain('2/3只')
   expect(host.textContent).toContain('异常隔离')
+  expect(host.textContent).toContain('原价截至2026-12-04')
+  expect(host.textContent).toContain('指标发布至2026-12-03')
   expect(host.querySelector('[role="alert"]')?.textContent).toContain('BROKEN.US')
 })
 
@@ -52,6 +55,15 @@ it('同步历史保留市场、覆盖和警告提示，便于再次查看', asyn
   expect(host.textContent).toContain('覆盖 2/3只')
   expect(host.textContent).toContain('部分完成')
   expect(host.textContent).toContain('1条警告')
+})
+
+it('仅同步港股指数时，任务和历史只展示指数写入结果', async () => {
+  const indexOnly = job({ market: 'hk', index_daily_rows: 48 })
+  await act(async () => root.render(<ActiveJobCard job={indexOnly} />))
+  expect(host.textContent).toContain('指数日K48 行')
+  expect(host.textContent).not.toMatch(/原价日K|指标日K/)
+  await act(async () => root.render(<HistoryRow job={indexOnly} onClick={() => {}} />))
+  expect(host.textContent).toContain('港股 · 指数日K 48行')
 })
 
 it('旧版A股任务仍按原字段展示，不新增虚假的市场覆盖', async () => {
